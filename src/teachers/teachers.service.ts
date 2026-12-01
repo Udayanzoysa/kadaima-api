@@ -5,6 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import {
+  CourseStatus,
   Prisma,
   QuizStatus,
   TeacherInquiryStatus,
@@ -30,6 +31,32 @@ import { assertValidSlug, slugFromName } from './slug.util';
 const DEFAULT_PAGE_LAYOUT: TeacherPageLayoutDto = {
   sections: TEACHER_PAGE_SECTION_IDS.map((id) => ({ id, visible: true })),
 };
+
+const WEEKDAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
+
+function formatWeekdayLabel(weekday: number): string {
+  return WEEKDAY_LABELS[weekday] ?? `Day ${weekday}`;
+}
+
+function formatTime24to12(hhmm: string): string {
+  const [hRaw, mRaw = '00'] = hhmm.split(':');
+  const h = Number(hRaw);
+  if (!Number.isFinite(h)) return hhmm;
+  const period = h >= 12 ? 'PM' : 'AM';
+  const hour12 = h % 12 || 12;
+  return `${hour12}:${mRaw} ${period}`;
+}
+
+function localizedText(value: unknown): string | null {
+  if (!value) return null;
+  if (typeof value === 'string') return value.trim() || null;
+  if (typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    const candidate = obj.en || obj.si || obj.ta;
+    return typeof candidate === 'string' && candidate.trim() ? candidate.trim() : null;
+  }
+  return null;
+}
 
 @Injectable()
 export class TeachersService {
@@ -92,10 +119,46 @@ export class TeachersService {
       },
     });
 
+    const myCourses = await this.prisma.course.findMany({
+      where: { createdById: userId },
+      orderBy: [{ sortOrder: 'asc' }, { createdAt: 'desc' }],
+      select: {
+        id: true,
+        title: true,
+        status: true,
+        _count: {
+          select: {
+            modules: true,
+            quizzes: true,
+            classBatches: true,
+          },
+        },
+      },
+    });
+
+    const myClasses = await this.prisma.classBatch.findMany({
+      where: {
+        OR: [
+          { primaryTeacherId: userId },
+          { teachers: { some: { teacherId: userId } } },
+        ],
+      },
+      orderBy: { createdAt: 'desc' },
+      select: {
+        id: true,
+        title: true,
+        status: true,
+        grade: true,
+        subject: true,
+      },
+    });
+
     return {
       ...profile,
       selectedQuizIds: profile.selectedQuizzes.map((r) => r.quizId),
       myQuizzes,
+      myCourses,
+      myClasses,
     };
   }
 
@@ -224,6 +287,7 @@ export class TeachersService {
           where: { isActive: true },
           orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
         },
+        selectedQuizzes: { select: { quizId: true } },
         user: {
           select: { id: true, name: true, firstName: true, lastName: true },
         },
@@ -233,7 +297,7 @@ export class TeachersService {
       throw new NotFoundException('Teacher page not found or not published.');
     }
 
-    const { user, ...rest } = profile;
+    const { user, selectedQuizzes, ...rest } = profile;
 
     // Fetch published classroom batches for this teacher if any exist
     const classroomBatches = await this.prisma.classBatch.findMany({
@@ -255,6 +319,7 @@ export class TeachersService {
             timezone: true,
             locationType: true,
           },
+          orderBy: [{ weekday: 'asc' }, { localStartTime: 'asc' }],
         },
         feePlans: {
           where: { isActive: true },
@@ -265,6 +330,35 @@ export class TeachersService {
         },
       },
       orderBy: { createdAt: 'desc' },
+    });
+
+    // Fetch published courses created by this teacher
+    const teacherCourses = await this.prisma.course.findMany({
+      where: {
+        createdById: user.id,
+        status: CourseStatus.Published,
+      },
+      orderBy: [{ sortOrder: 'asc' }, { createdAt: 'desc' }],
+      select: {
+        id: true,
+        title: true,
+        description: true,
+        modules: {
+          where: { status: CourseStatus.Published },
+          orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+          select: {
+            id: true,
+            title: true,
+          },
+        },
+        _count: {
+          select: {
+            modules: { where: { status: CourseStatus.Published } },
+            quizzes: { where: { status: QuizStatus.Published } },
+            classBatches: { where: { status: 'Published' as any } },
+          },
+        },
+      },
     });
 
     // Fetch upcoming sessions (without exposing private video/meeting URLs)
@@ -301,9 +395,21 @@ export class TeachersService {
       take: 8,
     });
 
-    const publishedQuizzesCount = await this.prisma.quiz.count({
-      where: { createdById: user.id, status: QuizStatus.Published },
-    });
+    const selectedQuizIds = selectedQuizzes.map((q) => q.quizId);
+    const publishedQuizzesCount =
+      profile.quizVisibility === TeacherQuizVisibility.SELECTED
+        ? selectedQuizIds.length > 0
+          ? await this.prisma.quiz.count({
+              where: {
+                createdById: user.id,
+                status: QuizStatus.Published,
+                id: { in: selectedQuizIds },
+              },
+            })
+          : 0
+        : await this.prisma.quiz.count({
+            where: { createdById: user.id, status: QuizStatus.Published },
+          });
 
     const activeEnrollmentsCount = await this.prisma.classEnrollment.count({
       where: {
@@ -317,37 +423,80 @@ export class TeachersService {
       },
     });
 
+    const classByCourseId = new Map<string, string>();
+    for (const b of classroomBatches) {
+      if (b.courseId && !classByCourseId.has(b.courseId)) {
+        classByCourseId.set(b.courseId, b.id);
+      }
+    }
+
     const formattedClassroomClasses = classroomBatches.map((b) => {
-      const scheduleSummary = (b as any).schedules
-        .map((s) => `Day ${s.weekday} ${s.localStartTime}-${s.localEndTime}`)
+      const formattedSchedules = (b as any).schedules.map((s) => {
+        const weekdayLabel = formatWeekdayLabel(s.weekday);
+        const timeRange = `${formatTime24to12(s.localStartTime)} - ${formatTime24to12(s.localEndTime)}`;
+        return {
+          id: s.id,
+          weekday: s.weekday,
+          weekdayLabel,
+          localStartTime: s.localStartTime,
+          localEndTime: s.localEndTime,
+          timeRange,
+          timezone: s.timezone,
+          locationType: s.locationType,
+        };
+      });
+      const scheduleSummary = formattedSchedules
+        .map((s) => `${s.weekdayLabel} • ${s.timeRange}`)
         .join(', ');
       const plan = b.feePlans[0];
-      const fee = plan ? `${plan.currency} ${(plan.amountMinor / 100).toLocaleString()} / ${plan.frequency.toLowerCase()}` : null;
+      const fee = plan
+        ? `${plan.currency} ${(plan.amountMinor / 100).toLocaleString()} / ${plan.frequency.toLowerCase()}`
+        : null;
       return {
         id: b.id,
-        title: (b.title as any)?.en || (b.title as any)?.si || ((b as any).course as any)?.title?.en || 'Class Batch',
-        description: (b.description as any)?.en || null,
+        title: localizedText(b.title) || localizedText((b as any).course?.title) || 'Class Batch',
+        description: localizedText(b.description),
+        subject: b.subject || null,
+        grade: b.grade || null,
+        courseId: b.courseId,
+        courseTitle: (b as any).course?.title || null,
         scheduleTime: scheduleSummary || null,
+        schedules: formattedSchedules,
         location: 'Live Class',
-        classDate: b.grade || 'General',
+        classDate: b.grade || null,
         feeLabel: fee,
+        isLive: true,
         isClassroomBatch: true,
       };
     });
 
+    const formattedCourses = teacherCourses.map((c) => ({
+      id: c.id,
+      title: c.title,
+      description: c.description,
+      modules: c.modules,
+      modulesCount: c._count.modules,
+      quizzesCount: c._count.quizzes,
+      classesCount: c._count.classBatches,
+      linkedClassId: classByCourseId.get(c.id) ?? null,
+    }));
+
+    const primarySubject =
+      classroomBatches.find((b) => b.subject?.trim())?.subject?.trim() || null;
     const totalClassesCount = profile.classes.length + formattedClassroomClasses.length;
 
     return {
       ...rest,
+      subject: primarySubject,
       publicUrlPath: `/t/${profile.slug}`,
       teacherUserId: user.id,
       stats: {
-        studentsCount: activeEnrollmentsCount > 0 ? activeEnrollmentsCount : 4200,
-        classesCount: totalClassesCount > 0 ? totalClassesCount : 12,
-        quizzesCount: publishedQuizzesCount > 0 ? publishedQuizzesCount : 28,
-        rating: 4.9,
-        reviewsCount: 1230,
+        studentsCount: activeEnrollmentsCount,
+        classesCount: totalClassesCount,
+        coursesCount: formattedCourses.length,
+        quizzesCount: publishedQuizzesCount,
       },
+      courses: formattedCourses,
       classroomClasses: formattedClassroomClasses,
       upcomingSessions,
     };
