@@ -1,7 +1,8 @@
 import { ForbiddenException } from '@nestjs/common';
-import { CourseStatus, QuestionStatus, Role } from '@prisma/client';
+import { CourseStatus, QuestionStatus, QuizStatus, Role } from '@prisma/client';
 import { CourseService } from './course.service';
 import { QuestionService } from '../question/question.service';
+import { QuizService } from '../quiz/quiz.service';
 
 describe('Teacher vs Admin Isolation (Courses, Modules & Questions)', () => {
   const teacherA = {
@@ -200,6 +201,71 @@ describe('Teacher vs Admin Isolation (Courses, Modules & Questions)', () => {
       await expect(questionService.getById(questionA.id, adminUser)).resolves.toBeDefined();
       await expect(
         questionService.updateStatus(questionA.id, QuestionStatus.Published, adminUser),
+      ).resolves.toBeDefined();
+    });
+  });
+
+  describe('QuizService scoping', () => {
+    let quizService: QuizService;
+    let prismaMock: any;
+
+    const quizA = {
+      id: 'z1111111-1111-4111-8111-111111111111',
+      createdById: teacherA.id,
+      courseId: 'c1111111-1111-4111-8111-111111111111',
+      status: QuizStatus.Published,
+      priceLkr: null,
+      quizQuestions: [],
+      sections: [],
+      _count: { quizQuestions: 0, attempts: 0 },
+    };
+
+    beforeEach(() => {
+      prismaMock = {
+        quiz: {
+          findMany: jest.fn().mockResolvedValue([quizA]),
+          count: jest.fn().mockResolvedValue(1),
+          findUnique: jest.fn().mockResolvedValue(quizA),
+          update: jest.fn().mockResolvedValue(quizA),
+          updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+          delete: jest.fn().mockResolvedValue(quizA),
+        },
+        $queryRaw: jest.fn().mockResolvedValue([]),
+      };
+      quizService = new QuizService(prismaMock);
+    });
+
+    it('filters listQuizzes by createdById for teachers, and allows SUPER_ADMIN to see all', async () => {
+      await quizService.listQuizzes(undefined, undefined, teacherA);
+      expect(prismaMock.quiz.findMany).toHaveBeenLastCalledWith(
+        expect.objectContaining({ where: { createdById: teacherA.id } }),
+      );
+
+      await quizService.listQuizzes(undefined, undefined, adminUser);
+      expect(prismaMock.quiz.findMany).toHaveBeenLastCalledWith(
+        expect.objectContaining({ where: {} }),
+      );
+    });
+
+    it('blocks Teacher B from reading, updating, changing status, or deleting Teacher A quiz', async () => {
+      await expect(quizService.getQuizById(quizA.id, teacherB)).rejects.toThrow(
+        ForbiddenException,
+      );
+      await expect(
+        quizService.updateQuiz(quizA.id, { status: QuizStatus.Archived }, teacherB),
+      ).rejects.toThrow(ForbiddenException);
+      await expect(
+        quizService.updateQuizStatus(quizA.id, QuizStatus.Archived, teacherB),
+      ).rejects.toThrow(ForbiddenException);
+      await expect(quizService.deleteQuiz(quizA.id, teacherB)).rejects.toThrow(
+        ForbiddenException,
+      );
+    });
+
+    it('allows SUPER_ADMIN to view and manage any teacher quiz', async () => {
+      await expect(quizService.getQuizById(quizA.id, adminUser)).resolves.toBeDefined();
+      await expect(
+        quizService.updateQuizStatus(quizA.id, QuizStatus.Published, adminUser),
       ).resolves.toBeDefined();
     });
   });

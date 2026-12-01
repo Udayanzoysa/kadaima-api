@@ -213,20 +213,43 @@ const questionSelect = (revealAnswers: boolean) => ({
 const HEARTBEAT_ACTIVE_MAX_GAP_SECONDS = 12;
 const MAX_TAB_VIOLATIONS = 3;
 
+export interface QuizActor {
+  id: string;
+  email?: string | null;
+  role?: Role | string | null;
+  team?: string | null;
+}
+
 @Injectable()
 export class QuizService {
   constructor(private prisma: PrismaService) {}
 
-  async getCourses(actor?: { id: string; email?: string | null; role?: Role | string | null }) {
-    const isAdmin = Boolean(actor && isPlatformOwner(actor));
+  private isAdmin(actor?: QuizActor): boolean {
+    return Boolean(actor && isPlatformOwner(actor));
+  }
+
+  private assertNotStudent(actor?: QuizActor) {
+    if (actor?.team === 'Student') {
+      throw new ForbiddenException('Students cannot access quiz management.');
+    }
+  }
+
+  private ownerFilter(actor?: QuizActor): { createdById?: string } {
+    if (!actor || this.isAdmin(actor)) return {};
+    return { createdById: actor.id };
+  }
+
+  async getCourses(actor?: QuizActor) {
+    this.assertNotStudent(actor);
+    const isAdmin = !actor || this.isAdmin(actor);
     return this.prisma.course.findMany({
-      where: !actor || isAdmin ? undefined : { createdById: actor.id },
+      where: isAdmin ? undefined : { createdById: actor.id },
       orderBy: { createdAt: 'desc' },
       include: {
         _count: {
           select: {
             quizzes: true,
-            modules: !actor || isAdmin ? true : { where: { createdById: actor.id } },
+            modules: isAdmin ? true : { where: { createdById: actor.id } },
           },
         },
       },
@@ -235,11 +258,9 @@ export class QuizService {
 
   async createCourse(
     title: string | { en: string; si: string; ta: string },
-    actor?: { id: string; team?: string | null },
+    actor?: QuizActor,
   ) {
-    if (actor?.team === 'Student') {
-      throw new ForbiddenException('Students cannot create courses.');
-    }
+    this.assertNotStudent(actor);
     const localized =
       typeof title === 'string'
         ? { en: title, si: title, ta: title }
@@ -271,13 +292,18 @@ export class QuizService {
   async listQuizzes(
     status?: QuizStatus,
     filters?: { courseId?: string; moduleId?: string; search?: string },
+    actor?: QuizActor,
   ) {
-    const where = await this.buildQuizListWhere({
-      status,
-      courseId: filters?.courseId,
-      moduleId: filters?.moduleId,
-      search: filters?.search,
-    });
+    this.assertNotStudent(actor);
+    const where = await this.buildQuizListWhere(
+      {
+        status,
+        courseId: filters?.courseId,
+        moduleId: filters?.moduleId,
+        search: filters?.search,
+      },
+      actor,
+    );
     const quizzes = await this.prisma.quiz.findMany({
       where,
       orderBy: { createdAt: 'desc' },
@@ -291,22 +317,29 @@ export class QuizService {
     return quizzes.map((q) => this.mapQuizListItem(q));
   }
 
-  async listQuizzesPaginated(opts: {
-    status?: QuizStatus;
-    courseId?: string;
-    moduleId?: string;
-    search?: string;
-    page?: number;
-    pageSize?: number;
-  }) {
+  async listQuizzesPaginated(
+    opts: {
+      status?: QuizStatus;
+      courseId?: string;
+      moduleId?: string;
+      search?: string;
+      page?: number;
+      pageSize?: number;
+    },
+    actor?: QuizActor,
+  ) {
+    this.assertNotStudent(actor);
     const page = Math.max(1, opts.page ?? 1);
     const pageSize = Math.min(100, Math.max(1, opts.pageSize ?? 10));
-    const where = await this.buildQuizListWhere({
-      status: opts.status,
-      courseId: opts.courseId,
-      moduleId: opts.moduleId,
-      search: opts.search,
-    });
+    const where = await this.buildQuizListWhere(
+      {
+        status: opts.status,
+        courseId: opts.courseId,
+        moduleId: opts.moduleId,
+        search: opts.search,
+      },
+      actor,
+    );
 
     const [total, quizzes] = await Promise.all([
       this.prisma.quiz.count({ where }),
@@ -333,13 +366,16 @@ export class QuizService {
     };
   }
 
-  private async buildQuizListWhere(filters: {
-    status?: QuizStatus;
-    courseId?: string;
-    moduleId?: string;
-    search?: string;
-  }): Promise<Prisma.QuizWhereInput> {
-    const where: Prisma.QuizWhereInput = {};
+  private async buildQuizListWhere(
+    filters: {
+      status?: QuizStatus;
+      courseId?: string;
+      moduleId?: string;
+      search?: string;
+    },
+    actor?: QuizActor,
+  ): Promise<Prisma.QuizWhereInput> {
+    const where: Prisma.QuizWhereInput = { ...this.ownerFilter(actor) };
     if (filters.status) where.status = filters.status;
     if (filters.courseId) where.courseId = filters.courseId;
     if (filters.moduleId) where.moduleId = filters.moduleId;
@@ -354,20 +390,22 @@ export class QuizService {
     return where;
   }
 
-  async bulkUpdateStatus(ids: string[], status: QuizStatus) {
+  async bulkUpdateStatus(ids: string[], status: QuizStatus, actor?: QuizActor) {
+    this.assertNotStudent(actor);
     if (!ids.length) throw new BadRequestException('No quiz IDs provided');
     const result = await this.prisma.quiz.updateMany({
-      where: { id: { in: ids } },
+      where: { id: { in: ids }, ...this.ownerFilter(actor) },
       data: { status },
     });
     return { updated: result.count, status };
   }
 
-  async bulkDelete(ids: string[]) {
+  async bulkDelete(ids: string[], actor?: QuizActor) {
+    this.assertNotStudent(actor);
     if (!ids.length) throw new BadRequestException('No quiz IDs provided');
 
     const quizzes = await this.prisma.quiz.findMany({
-      where: { id: { in: ids } },
+      where: { id: { in: ids }, ...this.ownerFilter(actor) },
       select: { id: true },
     });
 
@@ -451,12 +489,16 @@ export class QuizService {
     };
   }
 
-  async getQuizById(id: string) {
+  async getQuizById(id: string, actor?: QuizActor) {
+    this.assertNotStudent(actor);
     const quiz = await this.prisma.quiz.findUnique({
       where: { id },
       include: this.quizDetailInclude(true),
     });
     if (!quiz) throw new NotFoundException('Quiz not found');
+    if (actor && !this.isAdmin(actor) && quiz.createdById !== actor.id) {
+      throw new ForbiddenException('You can only access quizzes you created.');
+    }
     const mapped = this.mapQuizWithQuestions(quiz);
     return {
       ...mapped,
@@ -1522,9 +1564,13 @@ export class QuizService {
     return this.getQuizById(createdQuizId);
   }
 
-  async updateQuiz(id: string, dto: UpdateQuizDto) {
+  async updateQuiz(id: string, dto: UpdateQuizDto, actor?: QuizActor) {
+    this.assertNotStudent(actor);
     const existing = await this.prisma.quiz.findUnique({ where: { id } });
     if (!existing) throw new NotFoundException('Quiz not found');
+    if (actor && !this.isAdmin(actor) && existing.createdById !== actor.id) {
+      throw new ForbiddenException('You can only modify quizzes you created.');
+    }
 
     const languages = normalizeLanguages(
       dto.languages ??
@@ -1661,17 +1707,25 @@ export class QuizService {
     return this.getQuizById(id);
   }
 
-  async updateQuizStatus(id: string, status: QuizStatus) {
+  async updateQuizStatus(id: string, status: QuizStatus, actor?: QuizActor) {
+    this.assertNotStudent(actor);
     const quiz = await this.prisma.quiz.findUnique({ where: { id } });
     if (!quiz) throw new NotFoundException('Quiz not found');
+    if (actor && !this.isAdmin(actor) && quiz.createdById !== actor.id) {
+      throw new ForbiddenException('You can only modify quizzes you created.');
+    }
     await this.prisma.quiz.update({ where: { id }, data: { status } });
-    return this.getQuizById(id);
+    return this.getQuizById(id, actor);
   }
 
   /** Permanently deletes a quiz and cascaded attempts / unlocks / payments. */
-  async deleteQuiz(id: string) {
+  async deleteQuiz(id: string, actor?: QuizActor) {
+    this.assertNotStudent(actor);
     const quiz = await this.prisma.quiz.findUnique({ where: { id } });
     if (!quiz) throw new NotFoundException('Quiz not found');
+    if (actor && !this.isAdmin(actor) && quiz.createdById !== actor.id) {
+      throw new ForbiddenException('You can only delete quizzes you created.');
+    }
 
     await this.prisma.quiz.delete({ where: { id } });
     return { deleted: true, id };
@@ -2046,8 +2100,10 @@ export class QuizService {
     return match.id;
   }
 
-  async exportBackup(format: 'json' | 'xlsx' = 'json') {
+  async exportBackup(format: 'json' | 'xlsx' = 'json', actor?: QuizActor) {
+    this.assertNotStudent(actor);
     const rows = await this.prisma.quiz.findMany({
+      where: this.ownerFilter(actor),
       orderBy: { createdAt: 'asc' },
       include: {
         course: { select: { title: true } },

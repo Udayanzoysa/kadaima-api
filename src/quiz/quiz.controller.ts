@@ -154,6 +154,7 @@ export class QuizController {
   @ApiQuery({ name: 'page', required: false, type: Number })
   @ApiQuery({ name: 'pageSize', required: false, type: Number })
   listQuizzes(
+    @Req() req: any,
     @Query('status') status?: QuizStatus,
     @Query('courseId') courseId?: string,
     @Query('moduleId') moduleId?: string,
@@ -167,21 +168,24 @@ export class QuizController {
       search: search?.trim() || undefined,
     };
     if (page === undefined && pageSize === undefined) {
-      return this.quizService.listQuizzes(status, filters);
+      return this.quizService.listQuizzes(status, filters, req.user);
     }
-    return this.quizService.listQuizzesPaginated({
-      status,
-      ...filters,
-      page: page ? Number(page) : 1,
-      pageSize: pageSize ? Number(pageSize) : 10,
-    });
+    return this.quizService.listQuizzesPaginated(
+      {
+        status,
+        ...filters,
+        page: page ? Number(page) : 1,
+        pageSize: pageSize ? Number(pageSize) : 10,
+      },
+      req.user,
+    );
   }
 
   @Patch('bulk/status')
   @Audit('QUIZZES', AuditAction.CHANGE_STATUS)
   @ApiOperation({ summary: 'Bulk update quiz status' })
-  bulkUpdateStatus(@Body() dto: BulkUpdateQuizStatusDto) {
-    return this.quizService.bulkUpdateStatus(dto.ids, dto.status);
+  bulkUpdateStatus(@Body() dto: BulkUpdateQuizStatusDto, @Req() req: any) {
+    return this.quizService.bulkUpdateStatus(dto.ids, dto.status, req.user);
   }
 
   @Post('bulk/delete')
@@ -191,8 +195,8 @@ export class QuizController {
   @ApiOperation({
     summary: 'Permanently delete quizzes (requires DELETE or MANAGE on Quizzes)',
   })
-  bulkDelete(@Body() dto: BulkQuizIdsDto) {
-    return this.quizService.bulkDelete(dto.ids);
+  bulkDelete(@Body() dto: BulkQuizIdsDto, @Req() req: any) {
+    return this.quizService.bulkDelete(dto.ids, req.user);
   }
 
   @Get('export')
@@ -200,10 +204,11 @@ export class QuizController {
   @ApiQuery({ name: 'format', required: false, enum: ['json', 'xlsx'] })
   async exportBackup(
     @Query('format') format: string | undefined,
+    @Req() req: any,
     @Res({ passthrough: true }) res: Response,
   ) {
     const fmt = format === 'xlsx' ? 'xlsx' : 'json';
-    const file = await this.quizService.exportBackup(fmt);
+    const file = await this.quizService.exportBackup(fmt, req.user);
     res.set({
       'Content-Type': file.contentType,
       'Content-Disposition': `attachment; filename="${file.filename}"`,
@@ -253,22 +258,26 @@ export class QuizController {
 
   @Get(':id')
   @ApiOperation({ summary: 'Get quiz by ID with questions (teacher/admin view)' })
-  getQuiz(@Param('id') id: string) {
-    return this.quizService.getQuizById(id);
+  getQuiz(@Param('id') id: string, @Req() req: any) {
+    return this.quizService.getQuizById(id, req.user);
   }
 
   @Put(':id')
   @Audit('QUIZZES', AuditAction.UPDATE)
   @ApiOperation({ summary: 'Update quiz details and attached questions' })
-  updateQuiz(@Param('id') id: string, @Body() dto: UpdateQuizDto) {
-    return this.quizService.updateQuiz(id, dto);
+  updateQuiz(@Param('id') id: string, @Body() dto: UpdateQuizDto, @Req() req: any) {
+    return this.quizService.updateQuiz(id, dto, req.user);
   }
 
   @Patch(':id/status')
   @Audit('QUIZZES', AuditAction.CHANGE_STATUS)
   @ApiOperation({ summary: 'Update quiz status (Draft / Published / Archived)' })
-  updateStatus(@Param('id') id: string, @Body() dto: UpdateQuizStatusDto) {
-    return this.quizService.updateQuizStatus(id, dto.status);
+  updateStatus(
+    @Param('id') id: string,
+    @Body() dto: UpdateQuizStatusDto,
+    @Req() req: any,
+  ) {
+    return this.quizService.updateQuizStatus(id, dto.status, req.user);
   }
 
   @Delete(':id')
@@ -278,8 +287,8 @@ export class QuizController {
   @ApiOperation({
     summary: 'Permanently delete a quiz (requires DELETE or MANAGE on Quizzes)',
   })
-  deleteQuiz(@Param('id') id: string) {
-    return this.quizService.deleteQuiz(id);
+  deleteQuiz(@Param('id') id: string, @Req() req: any) {
+    return this.quizService.deleteQuiz(id, req.user);
   }
 
   @Get(':id/my-attempt')
