@@ -56,6 +56,78 @@ class HomepageHeroDto {
   @IsOptional()
   @IsBoolean()
   showSecondaryCta?: boolean;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  imageUrl?: string | null;
+}
+
+class HomepageMiddleBannerDto {
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsBoolean()
+  enabled?: boolean;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  imageUrl?: string | null;
+
+  @ApiPropertyOptional({ type: LocalizedHomepageTextDto })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => LocalizedHomepageTextDto)
+  badge?: LocalizedHomepageTextDto;
+
+  @ApiPropertyOptional({ type: LocalizedHomepageTextDto })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => LocalizedHomepageTextDto)
+  title?: LocalizedHomepageTextDto;
+
+  @ApiPropertyOptional({ type: LocalizedHomepageTextDto })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => LocalizedHomepageTextDto)
+  description?: LocalizedHomepageTextDto;
+
+  @ApiPropertyOptional({ type: LocalizedHomepageTextDto })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => LocalizedHomepageTextDto)
+  ctaLabel?: LocalizedHomepageTextDto;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  ctaHref?: string;
+}
+
+class HomepageFeaturedCourseDto {
+  @ApiPropertyOptional()
+  @IsUUID()
+  courseId!: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsUUID()
+  classId?: string | null;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsBoolean()
+  visible?: boolean;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(100)
+  sortOrder?: number;
 }
 
 class HomepageCategoryDto {
@@ -132,6 +204,31 @@ export class UpdateHomepageSettingsDto {
   @ValidateNested()
   @Type(() => HomepageHeroDto)
   hero?: HomepageHeroDto;
+
+  @ApiPropertyOptional({ type: HomepageMiddleBannerDto })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => HomepageMiddleBannerDto)
+  middleBanner?: HomepageMiddleBannerDto;
+
+  @ApiPropertyOptional({ example: 6 })
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  @Max(24)
+  maxFeaturedCourses?: number;
+
+  @ApiPropertyOptional({ type: [HomepageFeaturedCourseDto] })
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => HomepageFeaturedCourseDto)
+  featuredCourses?: HomepageFeaturedCourseDto[];
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsBoolean()
+  showQuizQuickLinks?: boolean;
 
   @ApiPropertyOptional({ example: 3 })
   @IsOptional()

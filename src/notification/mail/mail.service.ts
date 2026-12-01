@@ -10,6 +10,7 @@ import {
   SendNotificationPayload,
 } from '../interfaces/notification.interface';
 import {
+  buildClassInviteOtpEmail,
   buildEmailByKind,
   buildInviteEmail,
   buildPasswordChangedEmail,
@@ -20,6 +21,7 @@ import {
   buildSmtpTestEmail,
   buildTeacherActivatedEmail,
   buildTeacherPayoutEmail,
+  buildTeacherStudentJoinedEmail,
   buildWelcomeEmail,
   EMAIL_TEMPLATE_KINDS,
   EmailContent,
@@ -374,6 +376,67 @@ export class MailService implements INotificationService {
       attemptCount: options.attemptCount,
       reference: options.reference,
       currency: options.currency,
+    });
+    return this.deliver({
+      to: options.to,
+      subject: content.subject,
+      text: content.text,
+      html: content.html,
+    });
+  }
+
+  async sendClassInviteOtp(options: {
+    to: string;
+    studentName?: string | null;
+    classTitle: string;
+    courseTitle?: string | null;
+    teacherName?: string | null;
+    code: string;
+    expiresMinutes?: number;
+    verifyUrl?: string;
+  }): Promise<SentMailResult> {
+    const content = buildClassInviteOtpEmail({
+      recipientEmail: options.to,
+      studentName: options.studentName || undefined,
+      classTitle: options.classTitle,
+      courseTitle: options.courseTitle || undefined,
+      teacherName: options.teacherName || undefined,
+      code: options.code,
+      expiresMinutes: options.expiresMinutes ?? this.getExpiresMinutes(),
+      frontendUrl: this.getFrontendUrl(),
+      supportEmail: this.getSupportEmail(),
+      verifyUrl: options.verifyUrl,
+    });
+    return this.deliver({
+      to: options.to,
+      subject: content.subject,
+      text: content.text,
+      html: content.html,
+    });
+  }
+
+  async sendTeacherStudentJoined(options: {
+    to: string;
+    teacherName?: string | null;
+    classId: string;
+    classTitle: string;
+    studentName: string;
+    studentEmail: string;
+    studentPhone: string;
+    enrollmentStatus: string;
+  }): Promise<SentMailResult> {
+    const base = this.getFrontendUrl().replace(/\/$/, '');
+    const content = buildTeacherStudentJoinedEmail({
+      recipientEmail: options.to,
+      teacherName: options.teacherName || undefined,
+      classTitle: options.classTitle,
+      studentName: options.studentName,
+      studentEmail: options.studentEmail,
+      studentPhone: options.studentPhone,
+      enrollmentStatus: options.enrollmentStatus,
+      rosterUrl: `${base}/admin/classes/${options.classId}`,
+      frontendUrl: this.getFrontendUrl(),
+      supportEmail: this.getSupportEmail(),
     });
     return this.deliver({
       to: options.to,

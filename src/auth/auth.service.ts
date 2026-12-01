@@ -138,6 +138,138 @@ export class AuthService {
     }
   }
 
+  async getDefaultWorkspaceId(): Promise<string> {
+    const workspace = await this.getDefaultWorkspace();
+    return workspace.id;
+  }
+
+  async issueEmailOtpToken(userId: string, email: string) {
+    const plainToken = this.generateOtp();
+    const tokenHash = this.hashResetToken(plainToken);
+    const ttlSeconds = this.config.get<number>('RESET_TOKEN_TTL') ?? 600;
+    const expiresAt = new Date(Date.now() + ttlSeconds * 1000);
+    const expiresMinutes = Math.max(1, Math.round(ttlSeconds / 60));
+
+    await this.prisma.passwordResetToken.updateMany({
+      where: { userId, channel: PasswordResetChannel.EMAIL, isUsed: false },
+      data: { isUsed: true },
+    });
+
+    await this.prisma.passwordResetToken.create({
+      data: {
+        token: tokenHash,
+        userId,
+        channel: PasswordResetChannel.EMAIL,
+        destination: email.trim().toLowerCase(),
+        expiresAt,
+      },
+    });
+
+    return { code: plainToken, expiresMinutes };
+  }
+
+  async verifyInviteOtpAndIssueSession(input: {
+    email: string;
+    code: string;
+    newPassword?: string;
+    meta?: AuthRequestMeta;
+  }) {
+    const normalizedEmail = input.email.trim().toLowerCase();
+    const user = await this.prisma.user.findFirst({
+      where: { email: { equals: normalizedEmail, mode: 'insensitive' } },
+      include: { workspace: true },
+    });
+
+    if (!user || user.status === 'Inactive') {
+      throw new BadRequestException('Invalid or expired verification code.');
+    }
+
+    const tokenHash = this.hashResetToken(input.code.trim());
+    const record = await this.prisma.passwordResetToken.findFirst({
+      where: {
+        userId: user.id,
+        token: tokenHash,
+        channel: PasswordResetChannel.EMAIL,
+        isUsed: false,
+      },
+    });
+
+    if (!record || record.expiresAt <= new Date()) {
+      throw new BadRequestException('Invalid or expired verification code.');
+    }
+
+    const nextPassword = input.newPassword?.trim();
+    if (!user.passwordHash && (!nextPassword || nextPassword.length < 8)) {
+      throw new BadRequestException('Password must be at least 8 characters long.');
+    }
+
+    const passwordHash = nextPassword
+      ? await this.hashPassword(nextPassword)
+      : undefined;
+
+    await this.prisma.$transaction(async (tx) => {
+      if (passwordHash) {
+        await tx.user.update({
+          where: { id: user.id },
+          data: { passwordHash },
+        });
+      }
+      await tx.passwordResetToken.update({
+        where: { id: record.id },
+        data: { isUsed: true },
+      });
+      await tx.passwordResetToken.updateMany({
+        where: {
+          userId: user.id,
+          channel: PasswordResetChannel.EMAIL,
+          isUsed: false,
+        },
+        data: { isUsed: true },
+      });
+    });
+
+    if (!user.passwordHash) {
+      this.emitWelcomeEmail({
+        userId: user.id,
+        email: user.email,
+        userName: user.name || user.firstName || null,
+        accountType: 'student',
+      });
+    } else if (passwordHash) {
+      this.eventEmitter.emit(
+        PASSWORD_CHANGED_EVENT,
+        new PasswordChangedEvent(
+          user.id,
+          user.email,
+          user.name || user.firstName || null,
+          'reset',
+        ),
+      );
+    }
+
+    this.logAuthEvent(
+      AuditAction.LOGIN,
+      user,
+      input.meta,
+      'Completed class invite verification',
+    );
+
+    const session = this.generateSessionTokens(user);
+    return {
+      ...session,
+      user: {
+        id: user.id,
+        email: user.email,
+        name:
+          user.name ||
+          [user.firstName, user.lastName].filter(Boolean).join(' ') ||
+          user.email,
+        role: user.role,
+        team: user.team,
+      },
+    };
+  }
+
   private hashResetToken(plain: string) {
     return createHash('sha256').update(plain).digest('hex');
   }

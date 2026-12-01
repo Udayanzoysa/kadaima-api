@@ -9,6 +9,24 @@ export type HomepageHeroConfig = {
   title: LocalizedHomepageText;
   description: LocalizedHomepageText;
   showSecondaryCta: boolean;
+  imageUrl?: string | null;
+};
+
+export type HomepageMiddleBannerConfig = {
+  enabled: boolean;
+  imageUrl?: string | null;
+  badge: LocalizedHomepageText;
+  title: LocalizedHomepageText;
+  description: LocalizedHomepageText;
+  ctaLabel: LocalizedHomepageText;
+  ctaHref: string;
+};
+
+export type HomepageFeaturedCourseConfig = {
+  courseId: string;
+  classId?: string | null;
+  visible: boolean;
+  sortOrder: number;
 };
 
 export type HomepageCategoryConfig = {
@@ -31,6 +49,10 @@ export type HomepagePromoConfig = {
 
 export type HomepageConfig = {
   hero: HomepageHeroConfig;
+  middleBanner: HomepageMiddleBannerConfig;
+  maxFeaturedCourses: number;
+  featuredCourses: HomepageFeaturedCourseConfig[];
+  showQuizQuickLinks: boolean;
   maxCategories: number;
   categories: HomepageCategoryConfig[];
   promoSection: HomepagePromoConfig;
@@ -48,7 +70,20 @@ export const DEFAULT_HOMEPAGE_CONFIG: HomepageConfig = {
     title: emptyLocalized(),
     description: emptyLocalized(),
     showSecondaryCta: true,
+    imageUrl: null,
   },
+  middleBanner: {
+    enabled: false,
+    imageUrl: null,
+    badge: emptyLocalized(),
+    title: emptyLocalized(),
+    description: emptyLocalized(),
+    ctaLabel: emptyLocalized(),
+    ctaHref: '/classes',
+  },
+  maxFeaturedCourses: 6,
+  featuredCourses: [],
+  showQuizQuickLinks: true,
   maxCategories: 3,
   categories: [],
   promoSection: {
@@ -67,6 +102,30 @@ function asLocalized(raw: unknown): LocalizedHomepageText {
     en: typeof obj.en === 'string' ? obj.en : '',
     si: typeof obj.si === 'string' ? obj.si : '',
     ta: typeof obj.ta === 'string' ? obj.ta : '',
+  };
+}
+
+function asOptionalUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function asFeaturedCourse(raw: unknown, index: number): HomepageFeaturedCourseConfig | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Partial<HomepageFeaturedCourseConfig>;
+  const courseId = typeof obj.courseId === 'string' ? obj.courseId.trim() : '';
+  if (!courseId) return null;
+  const classId = typeof obj.classId === 'string' && obj.classId.trim() ? obj.classId.trim() : null;
+  const sortOrder =
+    typeof obj.sortOrder === 'number' && Number.isFinite(obj.sortOrder)
+      ? Math.floor(obj.sortOrder)
+      : index;
+  return {
+    courseId,
+    classId,
+    visible: obj.visible !== false,
+    sortOrder,
   };
 }
 
@@ -99,10 +158,27 @@ export function mergeHomepage(raw: unknown): HomepageConfig {
   const obj = (raw && typeof raw === 'object' ? raw : {}) as Partial<HomepageConfig>;
   const heroRaw =
     obj.hero && typeof obj.hero === 'object' ? (obj.hero as Partial<HomepageHeroConfig>) : {};
+  const middleRaw =
+    obj.middleBanner && typeof obj.middleBanner === 'object'
+      ? (obj.middleBanner as Partial<HomepageMiddleBannerConfig>)
+      : {};
   const promoRaw =
     obj.promoSection && typeof obj.promoSection === 'object'
       ? (obj.promoSection as Partial<HomepagePromoConfig>)
       : {};
+
+  const maxFeaturedCourses =
+    typeof obj.maxFeaturedCourses === 'number' && Number.isFinite(obj.maxFeaturedCourses)
+      ? Math.max(1, Math.min(24, Math.floor(obj.maxFeaturedCourses)))
+      : DEFAULT_HOMEPAGE_CONFIG.maxFeaturedCourses;
+
+  const featuredCourses = Array.isArray(obj.featuredCourses)
+    ? obj.featuredCourses
+        .map((c, i) => asFeaturedCourse(c, i))
+        .filter((c): c is HomepageFeaturedCourseConfig => Boolean(c))
+        .sort((a, b) => a.sortOrder - b.sortOrder)
+        .map((c, i) => ({ ...c, sortOrder: i }))
+    : [];
 
   const maxCategories =
     typeof obj.maxCategories === 'number' && Number.isFinite(obj.maxCategories)
@@ -123,7 +199,23 @@ export function mergeHomepage(raw: unknown): HomepageConfig {
       title: asLocalized(heroRaw.title),
       description: asLocalized(heroRaw.description),
       showSecondaryCta: heroRaw.showSecondaryCta !== false,
+      imageUrl: asOptionalUrl(heroRaw.imageUrl),
     },
+    middleBanner: {
+      enabled: Boolean(middleRaw.enabled),
+      imageUrl: asOptionalUrl(middleRaw.imageUrl),
+      badge: asLocalized(middleRaw.badge),
+      title: asLocalized(middleRaw.title),
+      description: asLocalized(middleRaw.description),
+      ctaLabel: asLocalized(middleRaw.ctaLabel),
+      ctaHref:
+        typeof middleRaw.ctaHref === 'string' && middleRaw.ctaHref.trim()
+          ? middleRaw.ctaHref.trim()
+          : DEFAULT_HOMEPAGE_CONFIG.middleBanner.ctaHref,
+    },
+    maxFeaturedCourses,
+    featuredCourses,
+    showQuizQuickLinks: obj.showQuizQuickLinks !== false,
     maxCategories,
     categories,
     promoSection: {

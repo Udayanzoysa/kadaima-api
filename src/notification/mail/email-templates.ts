@@ -873,3 +873,109 @@ export function buildEmailByKind(
       return buildWelcomeEmail({ ...common, accountType: 'student' });
   }
 }
+
+export function buildClassInviteOtpEmail(options: {
+  recipientEmail: string;
+  studentName?: string;
+  classTitle: string;
+  courseTitle?: string;
+  teacherName?: string;
+  code: string;
+  expiresMinutes: number;
+  frontendUrl: string;
+  supportEmail: string;
+  verifyUrl?: string;
+}): EmailContent {
+  const displayName =
+    options.studentName?.trim() || options.recipientEmail.split('@')[0];
+  const subject = `Verification Code for ${options.classTitle} — Kadaima`;
+  const expires = `${options.expiresMinutes} minute${options.expiresMinutes === 1 ? '' : 's'}`;
+
+  const bodyHtml = `
+    <p style="margin:0 0 14px;font-size:15px;line-height:1.6;color:#334155;">
+      You accepted an invitation to join <strong>${escapeHtml(options.classTitle)}</strong>${options.courseTitle ? ` (${escapeHtml(options.courseTitle)})` : ''}${options.teacherName ? ` taught by <strong>${escapeHtml(options.teacherName)}</strong>` : ''}.
+    </p>
+    <p style="margin:0 0 16px;font-size:15px;line-height:1.6;color:#334155;">
+      Enter the 6-digit verification code below to confirm your email and set your password:
+    </p>
+    <div style="margin:0 auto 24px;padding:18px 24px;background:#eff6ff;border:1px solid #bfdbfe;border-radius:12px;text-align:center;">
+      <div style="font-size:32px;font-weight:800;letter-spacing:8px;color:#1d4ed8;font-family:monospace;">
+        ${escapeHtml(options.code)}
+      </div>
+      <div style="margin-top:6px;font-size:12px;color:#475569;">
+        Expires in ${escapeHtml(expires)}
+      </div>
+    </div>`;
+
+  const html = renderEmailLayout({
+    subject,
+    title: 'Verify Your Email & Access Your Class',
+    displayName,
+    bodyHtml,
+    frontendUrl: options.frontendUrl,
+    supportEmail: options.supportEmail,
+    preheader: `Your verification code is ${options.code}`,
+    ctaUrl: options.verifyUrl,
+    ctaLabel: options.verifyUrl ? 'Open Verification Page' : undefined,
+  });
+
+  const text =
+    `Hi ${displayName},\n\n` +
+    `You joined "${options.classTitle}"${options.teacherName ? ` (${options.teacherName})` : ''}.\n` +
+    `Your verification code is: ${options.code}\n` +
+    `This code expires in ${expires}.\n` +
+    (options.verifyUrl ? `Verification page: ${options.verifyUrl}\n` : '');
+
+  return { subject, html, text };
+}
+
+export function buildTeacherStudentJoinedEmail(options: {
+  recipientEmail: string;
+  teacherName?: string;
+  classTitle: string;
+  studentName: string;
+  studentEmail: string;
+  studentPhone: string;
+  enrollmentStatus: string;
+  rosterUrl: string;
+  frontendUrl: string;
+  supportEmail: string;
+}): EmailContent {
+  const displayName =
+    options.teacherName?.trim() || options.recipientEmail.split('@')[0];
+  const subject = `New Student Accepted Invite: ${options.studentName} (${options.classTitle})`;
+
+  const bodyHtml = `
+    <p style="margin:0 0 14px;font-size:15px;line-height:1.6;color:#334155;">
+      A student has accepted your class invitation for <strong>${escapeHtml(options.classTitle)}</strong>.
+    </p>
+    <div style="margin:0 0 22px;padding:16px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;font-size:14px;line-height:1.65;color:#1e293b;">
+      <div><strong>Student Name:</strong> ${escapeHtml(options.studentName)}</div>
+      <div><strong>Email:</strong> ${escapeHtml(options.studentEmail)}</div>
+      <div><strong>Mobile Number:</strong> ${escapeHtml(options.studentPhone)}</div>
+      <div><strong>Enrollment Status:</strong> ${escapeHtml(options.enrollmentStatus)}</div>
+    </div>`;
+
+  const html = renderEmailLayout({
+    subject,
+    title: 'New Student Joined via Invite',
+    displayName,
+    bodyHtml,
+    frontendUrl: options.frontendUrl,
+    supportEmail: options.supportEmail,
+    preheader: `${options.studentName} (${options.studentPhone}) accepted your class invite.`,
+    ctaUrl: options.rosterUrl,
+    ctaLabel: 'View Class Roster',
+  });
+
+  const text =
+    `Hi ${displayName},\n\n` +
+    `A student accepted your invitation for "${options.classTitle}".\n` +
+    `Name: ${options.studentName}\n` +
+    `Email: ${options.studentEmail}\n` +
+    `Mobile: ${options.studentPhone}\n` +
+    `Status: ${options.enrollmentStatus}\n` +
+    `Roster: ${options.rosterUrl}\n`;
+
+  return { subject, html, text };
+}

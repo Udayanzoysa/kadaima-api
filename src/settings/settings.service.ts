@@ -1,6 +1,12 @@
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Prisma, QuizStatus } from '@prisma/client';
+import {
+  ClassBatchStatus,
+  ClassEnrollmentStatus,
+  CourseStatus,
+  Prisma,
+  QuizStatus,
+} from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   UpdateNotificationSettingsDto,
@@ -232,10 +238,14 @@ export class SettingsService {
         data: { homepage: config as unknown as Prisma.InputJsonValue },
       });
     }
-    const availableCourses = await this.listCoursesWithPublishedQuizzes();
+    const [availableCourses, publishableCourses] = await Promise.all([
+      this.listCoursesWithPublishedQuizzes(),
+      this.listPublishableHomepageCourses(),
+    ]);
     return {
       ...config,
       availableCourses,
+      publishableCourses,
       updatedAt: row.updatedAt,
     };
   }
@@ -244,6 +254,20 @@ export class SettingsService {
     const current = mergeHomepage((await this.ensureRow()).homepage);
     const next = mergeHomepage({
       hero: dto.hero !== undefined ? { ...current.hero, ...dto.hero } : current.hero,
+      middleBanner:
+        dto.middleBanner !== undefined
+          ? { ...current.middleBanner, ...dto.middleBanner }
+          : current.middleBanner,
+      maxFeaturedCourses:
+        dto.maxFeaturedCourses !== undefined
+          ? dto.maxFeaturedCourses
+          : current.maxFeaturedCourses,
+      featuredCourses:
+        dto.featuredCourses !== undefined ? dto.featuredCourses : current.featuredCourses,
+      showQuizQuickLinks:
+        dto.showQuizQuickLinks !== undefined
+          ? dto.showQuizQuickLinks
+          : current.showQuizQuickLinks,
       maxCategories:
         dto.maxCategories !== undefined ? dto.maxCategories : current.maxCategories,
       categories: dto.categories !== undefined ? dto.categories : current.categories,
@@ -265,8 +289,7 @@ export class SettingsService {
   }
 
   /**
-   * Resolved public home payload: hero + ordered sections with quizzes + promo.
-   * Empty category config falls back to all published courses (legacy keyword order).
+   * Resolved public home payload: hero + middle banner + featured courses + SEO quiz quick-links + promo.
    */
   async getPublicHomepage(guestSessionId?: string, userId?: string) {
     const row = await this.ensureRow();
@@ -279,7 +302,14 @@ export class SettingsService {
       });
     }
 
-    const allQuizzes = await this.loadPublishedQuizCards(guestSessionId, userId);
+    const [allQuizzes, seoQuickLinks, publishableCourses] = await Promise.all([
+      this.loadPublishedQuizCards(guestSessionId, userId),
+      this.listCoursesWithPublishedQuizzes(),
+      this.listPublishableHomepageCourses(),
+    ]);
+
+    const featuredCourses = this.resolveHomepageFeaturedCourses(config, publishableCourses);
+
     const byCourse = new Map<string, typeof allQuizzes>();
     for (const quiz of allQuizzes) {
       const list = byCourse.get(quiz.course.id) ?? [];
@@ -349,10 +379,181 @@ export class SettingsService {
 
     return {
       hero: config.hero,
+      middleBanner: config.middleBanner,
+      maxFeaturedCourses: config.maxFeaturedCourses,
+      featuredCourses,
+      showQuizQuickLinks: config.showQuizQuickLinks,
+      seoQuickLinks,
       maxCategories: config.maxCategories,
       promoSection: config.promoSection,
       sections,
     };
+  }
+
+  private resolveHomepageFeaturedCourses(
+    config: HomepageConfig,
+    publishableCourses: Awaited<ReturnType<SettingsService['listPublishableHomepageCourses']>>,
+  ) {
+    const byId = new Map(publishableCourses.map((c) => [c.id, c]));
+    const configured = config.featuredCourses
+      .filter((item) => item.visible && byId.has(item.courseId))
+      .sort((a, b) => a.sortOrder - b.sortOrder);
+
+    const limit = config.maxFeaturedCourses || 6;
+
+    if (configured.length > 0) {
+      return configured.slice(0, limit).map((cfg) => {
+        const course = byId.get(cfg.courseId)!;
+        const targetClass =
+          (cfg.classId ? course.classBatches.find((b) => b.id === cfg.classId) : undefined) ??
+          course.classBatches[0] ??
+          null;
+        return {
+          id: course.id,
+          title: course.title,
+          description: course.description,
+          studentsCount: course.studentsCount,
+          modulesCount: course.modulesCount,
+          publishedQuizCount: course.publishedQuizCount,
+          enrollmentDate: targetClass?.startDate ?? targetClass?.createdAt ?? course.createdAt,
+          targetClass,
+        };
+      });
+    }
+
+    // Default when admin hasn't curated featured courses yet: latest published courses (preferring courses with published classes)
+    const sorted = [...publishableCourses].sort((a, b) => {
+      const aHasClass = a.classBatches.length > 0 ? 1 : 0;
+      const bHasClass = b.classBatches.length > 0 ? 1 : 0;
+      if (aHasClass !== bHasClass) return bHasClass - aHasClass;
+      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+    });
+
+    return sorted.slice(0, limit).map((course) => {
+      const targetClass = course.classBatches[0] ?? null;
+      return {
+        id: course.id,
+        title: course.title,
+        description: course.description,
+        studentsCount: course.studentsCount,
+        modulesCount: course.modulesCount,
+        publishedQuizCount: course.publishedQuizCount,
+        enrollmentDate: targetClass?.startDate ?? targetClass?.createdAt ?? course.createdAt,
+        targetClass,
+      };
+    });
+  }
+
+  private async listPublishableHomepageCourses() {
+    const courses = await this.prisma.course.findMany({
+      where: { status: CourseStatus.Published },
+      orderBy: [{ createdAt: 'desc' }, { sortOrder: 'asc' }],
+      select: {
+        id: true,
+        title: true,
+        description: true,
+        sortOrder: true,
+        createdAt: true,
+        createdBy: {
+          select: {
+            id: true,
+            name: true,
+            teacherProfile: { select: { slug: true, displayName: true } },
+          },
+        },
+        _count: {
+          select: {
+            modules: { where: { status: CourseStatus.Published } },
+            quizzes: { where: { status: QuizStatus.Published } },
+          },
+        },
+        classBatches: {
+          where: { status: ClassBatchStatus.Published },
+          orderBy: [{ startDate: 'desc' }, { createdAt: 'desc' }],
+          select: {
+            id: true,
+            title: true,
+            grade: true,
+            subject: true,
+            startDate: true,
+            createdAt: true,
+            primaryTeacher: {
+              select: {
+                id: true,
+                name: true,
+                teacherProfile: { select: { slug: true, displayName: true } },
+              },
+            },
+            schedules: {
+              select: {
+                weekday: true,
+                localStartTime: true,
+                localEndTime: true,
+              },
+              orderBy: [{ weekday: 'asc' }, { localStartTime: 'asc' }],
+            },
+            feePlans: {
+              where: { isActive: true },
+              select: { amountMinor: true, currency: true, frequency: true },
+              take: 1,
+            },
+            _count: {
+              select: {
+                enrollments: { where: { status: ClassEnrollmentStatus.ACTIVE } },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    const weekdayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    return courses.map((c) => {
+      const studentsCount = c.classBatches.reduce(
+        (sum, b) => sum + (b._count?.enrollments ?? 0),
+        0,
+      );
+      const classBatches = c.classBatches.map((b) => {
+        const plan = b.feePlans[0];
+        const feeLabel = plan
+          ? `${plan.currency} ${(plan.amountMinor / 100).toLocaleString()} / ${plan.frequency.toLowerCase()}`
+          : null;
+        const scheduleSummary = b.schedules
+          .map((s) => `${weekdayNames[s.weekday] ?? `Day ${s.weekday}`} ${s.localStartTime}-${s.localEndTime}`)
+          .join(', ');
+        return {
+          id: b.id,
+          title: b.title,
+          grade: b.grade,
+          subject: b.subject,
+          startDate: b.startDate,
+          createdAt: b.createdAt,
+          studentsCount: b._count?.enrollments ?? 0,
+          feeLabel,
+          scheduleSummary: scheduleSummary || null,
+          teacherName:
+            b.primaryTeacher?.teacherProfile?.displayName ||
+            b.primaryTeacher?.name ||
+            null,
+          teacherSlug: b.primaryTeacher?.teacherProfile?.slug ?? null,
+        };
+      });
+
+      return {
+        id: c.id,
+        title: c.title,
+        description: c.description,
+        sortOrder: c.sortOrder,
+        createdAt: c.createdAt,
+        kind: courseKindFromEnTitle(c.title),
+        modulesCount: c._count.modules,
+        publishedQuizCount: c._count.quizzes,
+        studentsCount,
+        teacherName:
+          c.createdBy?.teacherProfile?.displayName || c.createdBy?.name || null,
+        classBatches,
+      };
+    });
   }
 
   private async buildSeededHomepageConfig(
