@@ -83,7 +83,7 @@ export const DEFAULT_HOMEPAGE_CONFIG: HomepageConfig = {
   },
   maxFeaturedCourses: 6,
   featuredCourses: [],
-  showQuizQuickLinks: true,
+  showQuizQuickLinks: false,
   maxCategories: 3,
   categories: [],
   promoSection: {
@@ -215,7 +215,7 @@ export function mergeHomepage(raw: unknown): HomepageConfig {
     },
     maxFeaturedCourses,
     featuredCourses,
-    showQuizQuickLinks: obj.showQuizQuickLinks !== false,
+    showQuizQuickLinks: obj.showQuizQuickLinks === true,
     maxCategories,
     categories,
     promoSection: {

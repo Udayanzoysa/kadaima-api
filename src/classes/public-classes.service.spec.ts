@@ -1,4 +1,4 @@
-import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { ClassBatchStatus, ClassEnrollmentStatus, Role } from '@prisma/client';
 import { hashInviteCode } from './classes.service';
 import { PublicClassesService } from './public-classes.service';
@@ -64,6 +64,7 @@ describe('PublicClassesService', () => {
         update: jest.fn(),
       },
       classEnrollment: {
+        findFirst: jest.fn(),
         findUnique: jest.fn(),
         count: jest.fn().mockResolvedValue(0),
         create: jest.fn(),
@@ -193,5 +194,102 @@ describe('PublicClassesService', () => {
     expect(res.accessToken).toBe('jwt-token-123');
     expect(res.classId).toBe('class-1');
     expect(res.enrollmentStatus).toBe(ClassEnrollmentStatus.ACTIVE);
+  });
+
+  it('requests direct public class enrollment as PENDING without an invite code', async () => {
+    const { service, prismaMock, authServiceMock, mailServiceMock } = buildMocks();
+    prismaMock.classBatch.findFirst.mockResolvedValueOnce({
+      id: 'class-1',
+      workspaceId: 'ws-1',
+      courseId: 'course-1',
+      primaryTeacherId: 'teacher-1',
+      academicYear: 2026,
+      capacity: 50,
+      status: ClassBatchStatus.Published,
+      title: { en: 'Workshop - Python Programming', si: '', ta: '' },
+      course: { id: 'course-1', title: { en: 'Workshop - Python Programming', si: '', ta: '' } },
+      primaryTeacher: {
+        id: 'teacher-1',
+        email: 'teacher@kadaima.com',
+        name: 'Nimal Silva',
+        teacherProfile: { slug: 'nimal', displayName: 'Nimal Silva', isPublic: true },
+      },
+      teachers: [],
+    });
+    prismaMock.user.findFirst.mockResolvedValueOnce(null);
+    prismaMock.user.create.mockResolvedValueOnce({
+      id: 'student-new',
+      email: 'newlearner@example.com',
+      name: 'Nethmi Fernando',
+      phoneNumber: '94772223344',
+      passwordHash: null,
+      role: Role.USER,
+    });
+    prismaMock.classEnrollment.findUnique.mockResolvedValueOnce(null);
+    prismaMock.classEnrollment.create.mockResolvedValueOnce({
+      id: 'enroll-pending-1',
+      classId: 'class-1',
+      studentId: 'student-new',
+      status: ClassEnrollmentStatus.PENDING,
+    });
+
+    const res = await service.requestPublicEnrollment('class-1', {
+      name: 'Nethmi Fernando',
+      mobileNumber: '0772223344',
+      email: 'newlearner@example.com',
+    });
+
+    expect(res.enrollmentStatus).toBe(ClassEnrollmentStatus.PENDING);
+    expect(res.requiresPasswordSetup).toBe(true);
+    expect(prismaMock.classInvitation.updateMany).not.toHaveBeenCalled();
+    expect(authServiceMock.issueEmailOtpToken).toHaveBeenCalledWith(
+      'student-new',
+      'newlearner@example.com',
+      'enroll-pending-1',
+    );
+    expect(mailServiceMock.sendClassInviteOtp).toHaveBeenCalled();
+    expect(mailServiceMock.sendTeacherStudentJoined).toHaveBeenCalledWith(
+      expect.objectContaining({
+        enrollmentStatus: ClassEnrollmentStatus.PENDING,
+      }),
+    );
+  });
+
+  it('requires existing accounts to sign in before requesting public enrollment', async () => {
+    const { service, prismaMock, authServiceMock, sampleBatch } = buildMocks();
+    prismaMock.classBatch.findFirst.mockResolvedValue(sampleBatch);
+    prismaMock.user.findFirst.mockResolvedValueOnce({ id: 'existing-user' }).mockResolvedValueOnce(null);
+
+    await expect(service.requestPublicEnrollment(sampleBatch.id, {
+      name: 'Existing Student',
+      mobileNumber: '0771234567',
+      email: 'student@example.com',
+    })).rejects.toThrow(ConflictException);
+    expect(prismaMock.classEnrollment.create).not.toHaveBeenCalled();
+    expect(authServiceMock.issueEmailOtpToken).not.toHaveBeenCalled();
+  });
+
+  it('requires an eligible enrollment before accepting a public setup code', async () => {
+    const { service, prismaMock, authServiceMock, sampleBatch } = buildMocks();
+    prismaMock.classBatch.findFirst.mockResolvedValue(sampleBatch);
+    prismaMock.classEnrollment.findFirst.mockResolvedValueOnce(null).mockResolvedValueOnce({
+      id: 'pending-enrollment',
+      status: ClassEnrollmentStatus.PENDING,
+    });
+    const setup = { email: 'student@example.com', otp: '654321', newPassword: 'Password123!' };
+
+    await expect(service.completePublicEnrollmentSetup(sampleBatch.id, setup)).rejects.toThrow(BadRequestException);
+    expect(authServiceMock.verifyInviteOtpAndIssueSession).not.toHaveBeenCalled();
+    await expect(service.completePublicEnrollmentSetup(sampleBatch.id, setup)).resolves.toMatchObject({
+      classId: sampleBatch.id,
+      enrollmentStatus: ClassEnrollmentStatus.PENDING,
+    });
+    expect(authServiceMock.verifyInviteOtpAndIssueSession).toHaveBeenCalledWith({
+      email: setup.email,
+      code: setup.otp,
+      newPassword: setup.newPassword,
+      publicEnrollmentId: 'pending-enrollment',
+      meta: undefined,
+    });
   });
 });

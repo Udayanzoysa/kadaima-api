@@ -36,6 +36,30 @@ export class StudentClassesController {
     return this.classesService.listStudentClasses(req.user);
   }
 
+  @Get('classes/:classId/enrollment-status')
+  @ApiOperation({
+    summary: 'Get signed-in student enrollment status for a specific class',
+  })
+  getMyEnrollmentStatus(
+    @Param('classId', ParseUUIDPipe) classId: string,
+    @Req() req: any,
+  ) {
+    return this.classesService.getStudentEnrollmentStatus(classId, req.user);
+  }
+
+  @Post('classes/:classId/request-enrollment')
+  @Audit('CLASSES', AuditAction.CREATE)
+  @ApiOperation({
+    summary:
+      'Request enrollment in a published class (creates PENDING enrollment awaiting teacher approval)',
+  })
+  requestEnrollment(
+    @Param('classId', ParseUUIDPipe) classId: string,
+    @Req() req: any,
+  ) {
+    return this.classesService.requestStudentEnrollment(classId, req.user);
+  }
+
   @Post('classes/:classId/respond')
   @Audit('CLASSES', AuditAction.CHANGE_STATUS)
   @ApiOperation({

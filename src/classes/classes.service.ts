@@ -12,6 +12,7 @@ import {
   AuditAction,
   ClassBatchStatus,
   ClassEnrollmentStatus,
+  ClassFeeFrequency,
   ClassLocationType,
   ClassQuizAssignmentStatus,
   ClassSessionStatus,
@@ -1780,6 +1781,14 @@ export class ClassesService {
       });
     });
 
+    if (transitioningToActive) {
+      await this.ensureActivePlanInvoiceForEnrollment(
+        batch.id,
+        updated.id,
+        updated.studentId,
+      );
+    }
+
     void this.auditService.log({
       action:
         dto.status && dto.status !== existing.status
@@ -1792,6 +1801,187 @@ export class ClassesService {
     });
 
     return this.formatEnrollmentRow({ ...updated, classBatch: batch });
+  }
+
+  private async ensureActivePlanInvoiceForEnrollment(
+    classId: string,
+    enrollmentId: string,
+    studentId: string,
+  ): Promise<void> {
+    if (!this.prisma.classFeePlan?.findFirst || !this.prisma.tuitionInvoice?.findFirst) {
+      return;
+    }
+
+    try {
+      const activePlan = await this.prisma.classFeePlan.findFirst({
+        where: { classId, isActive: true },
+        orderBy: { version: 'desc' },
+      });
+      if (!activePlan || activePlan.frequency !== ClassFeeFrequency.ONE_TIME || activePlan.amountMinor <= 0) return;
+
+      const periodYyyyMm = new Date().toISOString().slice(0, 7);
+      const existingInvoice = await this.prisma.tuitionInvoice.findFirst({
+        where: {
+          classId,
+          studentId,
+          status: { not: TuitionInvoiceStatus.VOIDED },
+          feePlan: { frequency: ClassFeeFrequency.ONE_TIME },
+        },
+      });
+      if (existingInvoice) return;
+
+      const periodCompact = periodYyyyMm.replace('-', '');
+      const cShort = classId.replace(/-/g, '').slice(0, 4).toUpperCase();
+      const sShort = studentId.replace(/-/g, '').slice(0, 4).toUpperCase();
+      const rand = randomBytes(2).toString('hex').toUpperCase();
+      const invoiceNumber = `INV-${periodCompact}-${cShort}-${sShort}-${rand}`;
+
+      const dueAt = new Date(
+        Date.now() + Math.max(1, activePlan.dueDay || 10) * 24 * 60 * 60 * 1000,
+      );
+
+      await this.prisma.tuitionInvoice.create({
+        data: {
+          classId,
+          enrollmentId,
+          studentId,
+          feePlanId: activePlan.id,
+          periodYyyyMm,
+          invoiceNumber,
+          currency: activePlan.currency,
+          subtotalMinor: activePlan.amountMinor,
+          discountMinor: 0,
+          surchargeMinor: 0,
+          totalMinor: activePlan.amountMinor,
+          paidMinor: 0,
+          balanceMinor: activePlan.amountMinor,
+          dueAt,
+          graceDays: activePlan.graceDays,
+          status: TuitionInvoiceStatus.ISSUED,
+          planSnapshotJson: {
+            feePlanId: activePlan.id,
+            name: activePlan.name,
+            version: activePlan.version,
+            amountMinor: activePlan.amountMinor,
+            currency: activePlan.currency,
+            frequency: activePlan.frequency,
+          },
+          notes: 'One-Time Course / Workshop Fee',
+        },
+      });
+    } catch {
+      // Non-blocking: billing can still be generated manually from Billing tab
+    }
+  }
+
+  async getStudentEnrollmentStatus(classId: string, actor: RequestActor) {
+    const enrollment = await this.prisma.classEnrollment.findUnique({
+      where: {
+        classId_studentId: {
+          classId,
+          studentId: actor.id,
+        },
+      },
+      select: {
+        id: true,
+        classId: true,
+        status: true,
+        studentCode: true,
+        joinedAt: true,
+        endedAt: true,
+        approvedAt: true,
+      },
+    });
+
+    return { enrollment: enrollment ?? null };
+  }
+
+  async requestStudentEnrollment(classId: string, actor: RequestActor) {
+    const batch = await this.prisma.classBatch.findFirst({
+      where: { id: classId, status: ClassBatchStatus.Published },
+      include: {
+        teachers: { select: { teacherId: true } },
+      },
+    });
+    if (!batch) {
+      throw new NotFoundException('Class not found or not currently open for enrollment.');
+    }
+
+    if (
+      batch.primaryTeacherId === actor.id ||
+      batch.teachers.some((t) => t.teacherId === actor.id)
+    ) {
+      throw new BadRequestException(
+        'Teachers assigned to this class cannot enroll as students.',
+      );
+    }
+
+    const existing = await this.prisma.classEnrollment.findUnique({
+      where: {
+        classId_studentId: {
+          classId: batch.id,
+          studentId: actor.id,
+        },
+      },
+    });
+
+    if (existing?.status === ClassEnrollmentStatus.SUSPENDED) {
+      throw new ForbiddenException(
+        'Your enrollment in this class is suspended. Please contact your teacher.',
+      );
+    }
+
+    if (
+      existing?.status === ClassEnrollmentStatus.ACTIVE ||
+      existing?.status === ClassEnrollmentStatus.PENDING
+    ) {
+      return {
+        id: existing.id,
+        classId: batch.id,
+        status: existing.status,
+      };
+    }
+
+    const now = new Date();
+    const studentCode =
+      existing?.studentCode ||
+      this.generateDefaultStudentCode(batch.academicYear, actor.id);
+
+    const saved = existing
+      ? await this.prisma.classEnrollment.update({
+          where: { id: existing.id },
+          data: {
+            status: ClassEnrollmentStatus.PENDING,
+            studentCode,
+            joinedAt: now,
+            endedAt: null,
+            approvedAt: null,
+            approvedById: null,
+          },
+        })
+      : await this.prisma.classEnrollment.create({
+          data: {
+            classId: batch.id,
+            studentId: actor.id,
+            status: ClassEnrollmentStatus.PENDING,
+            studentCode,
+            joinedAt: now,
+          },
+        });
+
+    void this.auditService.log({
+      action: AuditAction.CREATE,
+      subject: 'CLASSES',
+      targetId: saved.id,
+      description: `Student ${actor.email} requested enrollment in class ${batch.id} (PENDING teacher approval)`,
+      actor: { id: actor.id, email: actor.email, role: String(actor.role) },
+    });
+
+    return {
+      id: saved.id,
+      classId: batch.id,
+      status: saved.status,
+    };
   }
 
   async respondToStudentEnrollment(

@@ -16,11 +16,15 @@ import {
   Role,
 } from '@prisma/client';
 import { AuditService } from '../audit/audit.service';
-import { AuthRequestMeta, AuthService } from '../auth/auth.service';
+import { AuthRequestMeta, AuthService, publicEnrollmentSetupAccount } from '../auth/auth.service';
 import { validateAndCleanSriLankanNumber } from '../common/phone-validator';
 import { MailService } from '../notification/mail/mail.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { hashInviteCode } from './classes.service';
+import {
+  formatPublicCourseCardItem,
+  queryPublishedTeacherCourses,
+} from './public-course-catalog.util';
 import {
   AcceptClassInviteDto,
   CompleteInviteSetupDto,
@@ -77,6 +81,11 @@ export class PublicClassesService {
     private readonly mailService: MailService,
     private readonly auditService: AuditService,
   ) {}
+
+  async listPublicCourseCatalog() {
+    const courses = await queryPublishedTeacherCourses(this.prisma);
+    return courses.map((course) => formatPublicCourseCardItem(course));
+  }
 
   async getPublicClassOverview(classId: string) {
     const batch = await this.prisma.classBatch.findFirst({
@@ -260,7 +269,51 @@ export class PublicClassesService {
   async acceptInvitation(code: string, dto: AcceptClassInviteDto) {
     const invitation = await this.loadValidInvitation(code);
     const batch = invitation.classBatch;
+    const frontendBase = this.mailService.getFrontendUrl().replace(/\/$/, '');
 
+    return this.enrollWithEmailOtp({
+      batch,
+      dto,
+      targetStatus: invitation.requiresApproval
+        ? ClassEnrollmentStatus.PENDING
+        : ClassEnrollmentStatus.ACTIVE,
+      invitation,
+      buildVerifyUrl: (email) =>
+        `${frontendBase}/join/${encodeURIComponent(code.trim())}?step=verify&email=${encodeURIComponent(email)}`,
+      auditDescription: (email) =>
+        `Student ${email} accepted class invite (${invitation.codeHint}) for class ${batch.id}`,
+    });
+  }
+
+  async requestPublicEnrollment(classId: string, dto: AcceptClassInviteDto) {
+    const batch = await this.loadPublishedClassForEnrollment(classId);
+    const frontendBase = this.mailService.getFrontendUrl().replace(/\/$/, '');
+
+    return this.enrollWithEmailOtp({
+      batch,
+      dto,
+      targetStatus: ClassEnrollmentStatus.PENDING,
+      invitation: null,
+      buildVerifyUrl: (email) =>
+        `${frontendBase}/classes/${encodeURIComponent(batch.id)}?enrollStep=verify&email=${encodeURIComponent(email)}`,
+      auditDescription: (email) =>
+        `Student ${email} requested enrollment in class ${batch.id} (pending teacher approval)`,
+    });
+  }
+
+  private async enrollWithEmailOtp(params: {
+    batch: Awaited<ReturnType<PublicClassesService['loadPublishedClassForEnrollment']>>;
+    dto: AcceptClassInviteDto;
+    targetStatus: ClassEnrollmentStatus;
+    invitation: {
+      id: string;
+      codeHint: string;
+      maxUses: number | null;
+    } | null;
+    buildVerifyUrl: (email: string) => string;
+    auditDescription: (email: string) => string;
+  }) {
+    const { batch, dto, targetStatus, invitation } = params;
     const cleanName = dto.name.trim();
     const cleanEmail = dto.email.trim().toLowerCase();
     const cleanPhone = normalizeInvitePhone(dto.mobileNumber);
@@ -285,6 +338,25 @@ export class PublicClassesService {
       let user: NonNullable<typeof existingUser>;
 
       if (existingUser) {
+        if (!invitation) {
+          const setupInProgress = await tx.user.findFirst({
+            where: {
+              id: existingUser.id,
+              ...publicEnrollmentSetupAccount,
+              classEnrollments: {
+                some: {
+                  classId: batch.id,
+                  invitationId: null,
+                  status: { in: [ClassEnrollmentStatus.PENDING, ClassEnrollmentStatus.ACTIVE] },
+                },
+              },
+            },
+            select: { id: true },
+          });
+          if (!setupInProgress) {
+            throw new ConflictException('Please sign in with your existing account to enroll in this class.');
+          }
+        }
         if (existingUser.status === 'Inactive') {
           throw new ForbiddenException(
             'Your account is deactivated. Please contact support.',
@@ -355,14 +427,14 @@ export class PublicClassesService {
         );
       }
 
-      const targetStatus = invitation.requiresApproval
-        ? ClassEnrollmentStatus.PENDING
-        : ClassEnrollmentStatus.ACTIVE;
-
       let enrollment = existing;
       let isNewEnrollment = false;
 
-      if (!existing || (existing.status !== ClassEnrollmentStatus.ACTIVE && existing.status !== ClassEnrollmentStatus.PENDING)) {
+      if (
+        !existing ||
+        (existing.status !== ClassEnrollmentStatus.ACTIVE &&
+          existing.status !== ClassEnrollmentStatus.PENDING)
+      ) {
         if (
           targetStatus === ClassEnrollmentStatus.ACTIVE &&
           batch.capacity !== null
@@ -380,23 +452,25 @@ export class PublicClassesService {
           }
         }
 
-        const usageUpdate = await tx.classInvitation.updateMany({
-          where: {
-            id: invitation.id,
-            revokedAt: null,
-            ...(invitation.maxUses !== null
-              ? { usedCount: { lt: invitation.maxUses } }
-              : {}),
-          },
-          data: {
-            usedCount: { increment: 1 },
-          },
-        });
+        if (invitation) {
+          const usageUpdate = await tx.classInvitation.updateMany({
+            where: {
+              id: invitation.id,
+              revokedAt: null,
+              ...(invitation.maxUses !== null
+                ? { usedCount: { lt: invitation.maxUses } }
+                : {}),
+            },
+            data: {
+              usedCount: { increment: 1 },
+            },
+          });
 
-        if (usageUpdate.count === 0) {
-          throw new ConflictException(
-            'This invitation link is no longer available.',
-          );
+          if (usageUpdate.count === 0) {
+            throw new ConflictException(
+              'This invitation link is no longer available.',
+            );
+          }
         }
 
         const now = new Date();
@@ -409,7 +483,7 @@ export class PublicClassesService {
               where: { id: existing.id },
               data: {
                 status: targetStatus,
-                invitationId: invitation.id,
+                invitationId: invitation?.id ?? existing.invitationId,
                 studentCode,
                 joinedAt: now,
                 endedAt: null,
@@ -423,7 +497,7 @@ export class PublicClassesService {
                 classId: batch.id,
                 studentId: user.id,
                 status: targetStatus,
-                invitationId: invitation.id,
+                invitationId: invitation?.id ?? null,
                 studentCode,
                 joinedAt: now,
                 approvedAt:
@@ -443,15 +517,11 @@ export class PublicClassesService {
       batch.primaryTeacher.name ||
       'Your Teacher';
 
-    // Issue 6-digit email verification code
-    const { code: otpCode, expiresMinutes } =
-      await this.authService.issueEmailOtpToken(
-        outcome.user.id,
-        outcome.user.email,
-      );
+    const { code: otpCode, expiresMinutes } = invitation
+      ? await this.authService.issueEmailOtpToken(outcome.user.id, outcome.user.email)
+      : await this.authService.issueEmailOtpToken(outcome.user.id, outcome.user.email, outcome.enrollment.id);
 
-    const frontendBase = this.mailService.getFrontendUrl().replace(/\/$/, '');
-    const verifyUrl = `${frontendBase}/join/${encodeURIComponent(code.trim())}?step=verify&email=${encodeURIComponent(outcome.user.email)}`;
+    const verifyUrl = params.buildVerifyUrl(outcome.user.email);
 
     let emailDelivered = false;
     try {
@@ -472,7 +542,6 @@ export class PublicClassesService {
       );
     }
 
-    // Notify primary teacher with student's Name, Email, Mobile (non-blocking)
     if (outcome.isNewEnrollment && batch.primaryTeacher.email) {
       void this.mailService
         .sendTeacherStudentJoined({
@@ -496,7 +565,7 @@ export class PublicClassesService {
       action: AuditAction.CREATE,
       subject: 'CLASSES',
       targetId: outcome.enrollment.id,
-      description: `Student ${outcome.user.email} accepted class invite (${invitation.codeHint}) for class ${batch.id}`,
+      description: params.auditDescription(outcome.user.email),
       actor: {
         id: outcome.user.id,
         email: outcome.user.email,
@@ -513,8 +582,8 @@ export class PublicClassesService {
       hasExistingPassword: Boolean(outcome.user.passwordHash),
       emailDelivered,
       message: emailDelivered
-        ? `Verification code sent to ${outcome.user.email}. Enter it below to finish joining.`
-        : `Enrollment recorded. Please check ${outcome.user.email} for your verification code.`,
+        ? `Verification code sent to ${outcome.user.email}. Enter it below to finish.`
+        : `Request recorded. Please check ${outcome.user.email} for your verification code.`,
     };
   }
 
@@ -617,6 +686,122 @@ export class PublicClassesService {
       classTitle: invitation.classBatch.title,
       enrollmentStatus: enrollment?.status ?? ClassEnrollmentStatus.ACTIVE,
     };
+  }
+
+  async resendPublicEnrollmentOtp(classId: string, email: string) {
+    const batch = await this.loadPublishedClassForEnrollment(classId);
+    const enrollment = await this.findPublicEnrollmentForSetup(batch.id, email);
+    const user = enrollment.student;
+
+    const { code: otpCode, expiresMinutes } =
+      await this.authService.issueEmailOtpToken(user.id, user.email, enrollment.id);
+
+    const classTitle = pickLocalizedText(batch.title, 'Class');
+    const courseTitle = pickLocalizedText(batch.course?.title);
+    const teacherName =
+      batch.primaryTeacher.teacherProfile?.displayName ||
+      batch.primaryTeacher.name ||
+      'Your Teacher';
+
+    const frontendBase = this.mailService.getFrontendUrl().replace(/\/$/, '');
+    const verifyUrl = `${frontendBase}/classes/${encodeURIComponent(batch.id)}?enrollStep=verify&email=${encodeURIComponent(user.email)}`;
+
+    const sent = await this.mailService.sendClassInviteOtp({
+      to: user.email,
+      studentName: user.name,
+      classTitle,
+      courseTitle: courseTitle || null,
+      teacherName,
+      code: otpCode,
+      expiresMinutes,
+      verifyUrl,
+    });
+
+    return {
+      emailDelivered: sent.delivered,
+      message: sent.delivered
+        ? `A new verification code was sent to ${user.email}.`
+        : 'Verification code regenerated (check server SMTP configuration).',
+    };
+  }
+
+  async completePublicEnrollmentSetup(
+    classId: string,
+    dto: CompleteInviteSetupDto,
+    meta?: AuthRequestMeta,
+  ) {
+    const batch = await this.prisma.classBatch.findFirst({
+      where: { id: classId, status: ClassBatchStatus.Published },
+      select: { id: true, status: true, title: true },
+    });
+    if (!batch) {
+      throw new NotFoundException('Published class not found.');
+    }
+
+    const enrollment = await this.findPublicEnrollmentForSetup(batch.id, dto.email);
+    const authResult = await this.authService.verifyInviteOtpAndIssueSession({
+      email: dto.email,
+      code: dto.otp,
+      newPassword: dto.newPassword,
+      publicEnrollmentId: enrollment.id,
+      meta,
+    });
+
+    return {
+      ...authResult,
+      classId: batch.id,
+      classTitle: batch.title,
+      enrollmentStatus: enrollment.status,
+    };
+  }
+
+  private async findPublicEnrollmentForSetup(classId: string, email: string) {
+    const enrollment = await this.prisma.classEnrollment.findFirst({
+      where: {
+        classId,
+        invitationId: null,
+        status: { in: [ClassEnrollmentStatus.PENDING, ClassEnrollmentStatus.ACTIVE] },
+        student: {
+          ...publicEnrollmentSetupAccount,
+          email: { equals: email.trim().toLowerCase(), mode: 'insensitive' },
+        },
+      },
+      select: { id: true, status: true, student: { select: { id: true, email: true, name: true } } },
+    });
+    if (!enrollment) {
+      throw new BadRequestException('No enrollment setup found. If you already have a Kadaima account, please sign in.');
+    }
+    return enrollment;
+  }
+
+  private async loadPublishedClassForEnrollment(classId: string) {
+    const batch = await this.prisma.classBatch.findFirst({
+      where: { id: classId, status: ClassBatchStatus.Published },
+      include: {
+        course: { select: { id: true, title: true } },
+        primaryTeacher: {
+          select: {
+            id: true,
+            email: true,
+            name: true,
+            firstName: true,
+            lastName: true,
+            teacherProfile: {
+              select: { slug: true, displayName: true, isPublic: true },
+            },
+          },
+        },
+        teachers: {
+          include: {
+            teacher: { select: { id: true, email: true } },
+          },
+        },
+      },
+    });
+    if (!batch) {
+      throw new NotFoundException('Class not found or not open for enrollment.');
+    }
+    return batch;
   }
 
   private async loadValidInvitation(code: string) {

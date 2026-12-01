@@ -22,7 +22,7 @@ import {
 } from './dto/forgot-password.dto';
 import { ResetPasswordDto } from './dto/reset-password.dto';
 import { ValidateResetTokenDto } from './dto/validate-reset-token.dto';
-import { PasswordResetChannel, Role, Action, Subject } from '@prisma/client';
+import { ClassEnrollmentStatus, PasswordResetChannel, Role, Action, Subject, type Prisma } from '@prisma/client';
 import { validateAndCleanSriLankanNumber } from '../common/phone-validator';
 import {
   PASSWORD_CHANGED_EVENT,
@@ -42,6 +42,19 @@ import { AuditAction } from '@prisma/client';
 import { AuditService } from '../audit/audit.service';
 
 const DEFAULT_WORKSPACE_NAME = 'Techwing LMS';
+
+export const publicEnrollmentSetupAccount = {
+  status: 'Active',
+  team: 'Student',
+  role: Role.USER,
+  passwordHash: null,
+  googleId: null,
+  isTwoFactorEnabled: false,
+  canManagePermissions: false,
+  canViewOthers: false,
+  customRoleId: null,
+  permissions: { none: {} },
+} satisfies Prisma.UserWhereInput;
 
 /** IP / user-agent forwarded from the controller for auth event logging. */
 export interface AuthRequestMeta {
@@ -143,9 +156,11 @@ export class AuthService {
     return workspace.id;
   }
 
-  async issueEmailOtpToken(userId: string, email: string) {
+  async issueEmailOtpToken(userId: string, email: string, enrollmentId?: string) {
     const plainToken = this.generateOtp();
-    const tokenHash = this.hashResetToken(plainToken);
+    const tokenHash = this.hashResetToken(
+      enrollmentId ? `public-enrollment:${enrollmentId}:${plainToken}` : plainToken,
+    );
     const ttlSeconds = this.config.get<number>('RESET_TOKEN_TTL') ?? 600;
     const expiresAt = new Date(Date.now() + ttlSeconds * 1000);
     const expiresMinutes = Math.max(1, Math.round(ttlSeconds / 60));
@@ -172,11 +187,27 @@ export class AuthService {
     email: string;
     code: string;
     newPassword?: string;
+    publicEnrollmentId?: string;
     meta?: AuthRequestMeta;
   }) {
     const normalizedEmail = input.email.trim().toLowerCase();
+    const setupAccount: Prisma.UserWhereInput = input.publicEnrollmentId
+      ? {
+          ...publicEnrollmentSetupAccount,
+          classEnrollments: {
+            some: {
+              id: input.publicEnrollmentId,
+              invitationId: null,
+              status: { in: [ClassEnrollmentStatus.PENDING, ClassEnrollmentStatus.ACTIVE] },
+            },
+          },
+        }
+      : {};
     const user = await this.prisma.user.findFirst({
-      where: { email: { equals: normalizedEmail, mode: 'insensitive' } },
+      where: {
+        email: { equals: normalizedEmail, mode: 'insensitive' },
+        ...setupAccount,
+      },
       include: { workspace: true },
     });
 
@@ -184,7 +215,10 @@ export class AuthService {
       throw new BadRequestException('Invalid or expired verification code.');
     }
 
-    const tokenHash = this.hashResetToken(input.code.trim());
+    const code = input.code.trim();
+    const tokenHash = this.hashResetToken(
+      input.publicEnrollmentId ? `public-enrollment:${input.publicEnrollmentId}:${code}` : code,
+    );
     const record = await this.prisma.passwordResetToken.findFirst({
       where: {
         userId: user.id,
@@ -208,16 +242,30 @@ export class AuthService {
       : undefined;
 
     await this.prisma.$transaction(async (tx) => {
-      if (passwordHash) {
-        await tx.user.update({
-          where: { id: user.id },
+      if (input.publicEnrollmentId) {
+        const updated = await tx.user.updateMany({
+          where: { id: user.id, ...setupAccount },
           data: { passwordHash },
         });
+        const claimed = await tx.passwordResetToken.updateMany({
+          where: { id: record.id, isUsed: false, expiresAt: { gt: new Date() } },
+          data: { isUsed: true },
+        });
+        if (updated.count !== 1 || claimed.count !== 1) {
+          throw new BadRequestException('Invalid or expired verification code.');
+        }
+      } else {
+        if (passwordHash) {
+          await tx.user.update({
+            where: { id: user.id },
+            data: { passwordHash },
+          });
+        }
+        await tx.passwordResetToken.update({
+          where: { id: record.id },
+          data: { isUsed: true },
+        });
       }
-      await tx.passwordResetToken.update({
-        where: { id: record.id },
-        data: { isUsed: true },
-      });
       await tx.passwordResetToken.updateMany({
         where: {
           userId: user.id,

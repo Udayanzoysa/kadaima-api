@@ -375,7 +375,9 @@ export class BillingService {
     const dueDay = dto.dueDay ?? 10;
     const graceDays = dto.graceDays ?? 5;
     const prorationPolicy =
-      dto.prorationPolicy ?? ClassProrationPolicy.FULL_MONTH;
+      frequency === ClassFeeFrequency.ONE_TIME
+        ? ClassProrationPolicy.FULL_MONTH
+        : dto.prorationPolicy ?? ClassProrationPolicy.FULL_MONTH;
     const overdueAccessPolicy =
       dto.overdueAccessPolicy ?? ClassOverdueAccessPolicy.ALLOW_WITH_WARNING;
     const activeFrom = dto.activeFrom ? new Date(dto.activeFrom) : new Date();
@@ -541,6 +543,24 @@ export class BillingService {
       existingInvoices.map((inv) => inv.studentId),
     );
 
+    if (activePlan.frequency === ClassFeeFrequency.ONE_TIME) {
+      const priorOneTimeInvoices = await this.prisma.tuitionInvoice.findMany({
+        where: {
+          classId,
+          status: { not: TuitionInvoiceStatus.VOIDED },
+          feePlan: { frequency: ClassFeeFrequency.ONE_TIME },
+        },
+        select: {
+          enrollmentId: true,
+          studentId: true,
+        },
+      });
+      for (const prior of priorOneTimeInvoices) {
+        existingByEnrollment.add(prior.enrollmentId);
+        existingByStudent.add(prior.studentId);
+      }
+    }
+
     const dueAt = buildDueDateUtc(dto.periodYyyyMm, activePlan.dueDay);
     const planSnapshot: Prisma.InputJsonValue = {
       planId: activePlan.id,
@@ -567,12 +587,15 @@ export class BillingService {
           continue;
         }
 
-        const subtotalMinor = computeProratedSubtotalMinor(
-          activePlan.amountMinor,
-          activePlan.prorationPolicy,
-          dto.periodYyyyMm,
-          enrollment.joinedAt,
-        );
+        const subtotalMinor =
+          activePlan.frequency === ClassFeeFrequency.ONE_TIME
+            ? Math.max(0, Math.trunc(activePlan.amountMinor || 0))
+            : computeProratedSubtotalMinor(
+                activePlan.amountMinor,
+                activePlan.prorationPolicy,
+                dto.periodYyyyMm,
+                enrollment.joinedAt,
+              );
 
         const reconciled = reconcileInvoiceFinancials({
           subtotalMinor,

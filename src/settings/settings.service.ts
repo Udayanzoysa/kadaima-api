@@ -6,6 +6,7 @@ import {
   CourseStatus,
   Prisma,
   QuizStatus,
+  Role,
 } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import {
@@ -25,6 +26,10 @@ import {
   SmtpConfig,
 } from './notification-config.types';
 import { mergeSeo } from './seo-config.types';
+import {
+  formatPublicCourseCardItem,
+  queryPublishedTeacherCourses,
+} from '../classes/public-course-catalog.util';
 import {
   courseKindFromEnTitle,
   HomepageCategoryConfig,
@@ -49,7 +54,7 @@ export class SettingsService {
     private readonly prisma: PrismaService,
     private readonly notificationConfig: NotificationConfigService,
     private readonly config: ConfigService,
-  ) {}
+  ) { }
 
   async getBillingSettings() {
     const row = await this.ensureRow();
@@ -325,12 +330,12 @@ export class SettingsService {
     let sectionDefs: HomepageCategoryConfig[] = useConfigured
       ? configured
       : [...byCourse.keys()].map((courseId, i) => ({
-          courseId,
-          visible: true,
-          sortOrder: i,
-          maxQuizzes: 48,
-          quizIds: [],
-        }));
+        courseId,
+        visible: true,
+        sortOrder: i,
+        maxQuizzes: 48,
+        quizIds: [],
+      }));
 
     if (useConfigured) {
       sectionDefs = sectionDefs.slice(0, config.maxCategories);
@@ -404,24 +409,11 @@ export class SettingsService {
     if (configured.length > 0) {
       return configured.slice(0, limit).map((cfg) => {
         const course = byId.get(cfg.courseId)!;
-        const targetClass =
-          (cfg.classId ? course.classBatches.find((b) => b.id === cfg.classId) : undefined) ??
-          course.classBatches[0] ??
-          null;
-        return {
-          id: course.id,
-          title: course.title,
-          description: course.description,
-          studentsCount: course.studentsCount,
-          modulesCount: course.modulesCount,
-          publishedQuizCount: course.publishedQuizCount,
-          enrollmentDate: targetClass?.startDate ?? targetClass?.createdAt ?? course.createdAt,
-          targetClass,
-        };
+        return formatPublicCourseCardItem(course, cfg.classId);
       });
     }
 
-    // Default when admin hasn't curated featured courses yet: latest published courses (preferring courses with published classes)
+    // Default when admin hasn't curated featured courses yet: latest published courses (newest first, preferring courses with published classes)
     const sorted = [...publishableCourses].sort((a, b) => {
       const aHasClass = a.classBatches.length > 0 ? 1 : 0;
       const bHasClass = b.classBatches.length > 0 ? 1 : 0;
@@ -429,131 +421,11 @@ export class SettingsService {
       return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
     });
 
-    return sorted.slice(0, limit).map((course) => {
-      const targetClass = course.classBatches[0] ?? null;
-      return {
-        id: course.id,
-        title: course.title,
-        description: course.description,
-        studentsCount: course.studentsCount,
-        modulesCount: course.modulesCount,
-        publishedQuizCount: course.publishedQuizCount,
-        enrollmentDate: targetClass?.startDate ?? targetClass?.createdAt ?? course.createdAt,
-        targetClass,
-      };
-    });
+    return sorted.slice(0, limit).map((course) => formatPublicCourseCardItem(course));
   }
 
   private async listPublishableHomepageCourses() {
-    const courses = await this.prisma.course.findMany({
-      where: { status: CourseStatus.Published },
-      orderBy: [{ createdAt: 'desc' }, { sortOrder: 'asc' }],
-      select: {
-        id: true,
-        title: true,
-        description: true,
-        sortOrder: true,
-        createdAt: true,
-        createdBy: {
-          select: {
-            id: true,
-            name: true,
-            teacherProfile: { select: { slug: true, displayName: true } },
-          },
-        },
-        _count: {
-          select: {
-            modules: { where: { status: CourseStatus.Published } },
-            quizzes: { where: { status: QuizStatus.Published } },
-          },
-        },
-        classBatches: {
-          where: { status: ClassBatchStatus.Published },
-          orderBy: [{ startDate: 'desc' }, { createdAt: 'desc' }],
-          select: {
-            id: true,
-            title: true,
-            grade: true,
-            subject: true,
-            startDate: true,
-            createdAt: true,
-            primaryTeacher: {
-              select: {
-                id: true,
-                name: true,
-                teacherProfile: { select: { slug: true, displayName: true } },
-              },
-            },
-            schedules: {
-              select: {
-                weekday: true,
-                localStartTime: true,
-                localEndTime: true,
-              },
-              orderBy: [{ weekday: 'asc' }, { localStartTime: 'asc' }],
-            },
-            feePlans: {
-              where: { isActive: true },
-              select: { amountMinor: true, currency: true, frequency: true },
-              take: 1,
-            },
-            _count: {
-              select: {
-                enrollments: { where: { status: ClassEnrollmentStatus.ACTIVE } },
-              },
-            },
-          },
-        },
-      },
-    });
-
-    const weekdayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-    return courses.map((c) => {
-      const studentsCount = c.classBatches.reduce(
-        (sum, b) => sum + (b._count?.enrollments ?? 0),
-        0,
-      );
-      const classBatches = c.classBatches.map((b) => {
-        const plan = b.feePlans[0];
-        const feeLabel = plan
-          ? `${plan.currency} ${(plan.amountMinor / 100).toLocaleString()} / ${plan.frequency.toLowerCase()}`
-          : null;
-        const scheduleSummary = b.schedules
-          .map((s) => `${weekdayNames[s.weekday] ?? `Day ${s.weekday}`} ${s.localStartTime}-${s.localEndTime}`)
-          .join(', ');
-        return {
-          id: b.id,
-          title: b.title,
-          grade: b.grade,
-          subject: b.subject,
-          startDate: b.startDate,
-          createdAt: b.createdAt,
-          studentsCount: b._count?.enrollments ?? 0,
-          feeLabel,
-          scheduleSummary: scheduleSummary || null,
-          teacherName:
-            b.primaryTeacher?.teacherProfile?.displayName ||
-            b.primaryTeacher?.name ||
-            null,
-          teacherSlug: b.primaryTeacher?.teacherProfile?.slug ?? null,
-        };
-      });
-
-      return {
-        id: c.id,
-        title: c.title,
-        description: c.description,
-        sortOrder: c.sortOrder,
-        createdAt: c.createdAt,
-        kind: courseKindFromEnTitle(c.title),
-        modulesCount: c._count.modules,
-        publishedQuizCount: c._count.quizzes,
-        studentsCount,
-        teacherName:
-          c.createdBy?.teacherProfile?.displayName || c.createdBy?.name || null,
-        classBatches,
-      };
-    });
+    return queryPublishedTeacherCourses(this.prisma);
   }
 
   private async buildSeededHomepageConfig(

@@ -449,8 +449,9 @@ export class TeachersService {
         .map((s) => `${s.weekdayLabel} • ${s.timeRange}`)
         .join(', ');
       const plan = b.feePlans[0];
+      const freqLabel = plan?.frequency === 'ONE_TIME' ? 'one-time' : 'monthly';
       const fee = plan
-        ? `${plan.currency} ${(plan.amountMinor / 100).toLocaleString()} / ${plan.frequency.toLowerCase()}`
+        ? `${plan.currency} ${(plan.amountMinor / 100).toLocaleString()} / ${freqLabel}`
         : null;
       return {
         id: b.id,
