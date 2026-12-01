@@ -94,6 +94,7 @@ export class QuestionController {
     description: 'Detected from the script used in the text, not the JSON slot it sits in',
   })
   list(
+    @Req() req: any,
     @Query('status') status?: QuestionStatus,
     @Query('page') page?: string,
     @Query('pageSize') pageSize?: string,
@@ -111,21 +112,24 @@ export class QuestionController {
       unassigned: unassigned === 'true' || unassigned === '1',
     };
     if (page === undefined && pageSize === undefined) {
-      return this.questionService.list(status, filters);
+      return this.questionService.list(status, filters, req.user);
     }
-    return this.questionService.listPaginated({
-      ...filters,
-      status,
-      page: page ? Number(page) : 1,
-      pageSize: pageSize ? Number(pageSize) : 10,
-    });
+    return this.questionService.listPaginated(
+      {
+        ...filters,
+        status,
+        page: page ? Number(page) : 1,
+        pageSize: pageSize ? Number(pageSize) : 10,
+      },
+      req.user,
+    );
   }
 
   @Patch('bulk/status')
   @Audit('QUESTIONS', AuditAction.CHANGE_STATUS)
   @ApiOperation({ summary: 'Bulk update question status' })
-  bulkUpdateStatus(@Body() dto: BulkUpdateQuestionStatusDto) {
-    return this.questionService.bulkUpdateStatus(dto.ids, dto.status);
+  bulkUpdateStatus(@Body() dto: BulkUpdateQuestionStatusDto, @Req() req: any) {
+    return this.questionService.bulkUpdateStatus(dto.ids, dto.status, req.user);
   }
 
   @Post('bulk/delete')
@@ -133,8 +137,8 @@ export class QuestionController {
   @CheckPolicies({ action: Action.DELETE, subject: Subject.QUIZZES })
   @Audit('QUESTIONS', AuditAction.DELETE)
   @ApiOperation({ summary: 'Permanently bulk-delete questions' })
-  bulkDelete(@Body() dto: BulkQuestionIdsDto) {
-    return this.questionService.bulkDelete(dto.ids);
+  bulkDelete(@Body() dto: BulkQuestionIdsDto, @Req() req: any) {
+    return this.questionService.bulkDelete(dto.ids, req.user);
   }
 
   @Get('export')
@@ -142,10 +146,11 @@ export class QuestionController {
   @ApiQuery({ name: 'format', required: false, enum: ['json', 'xlsx'] })
   async exportBackup(
     @Query('format') format: string | undefined,
+    @Req() req: any,
     @Res({ passthrough: true }) res: Response,
   ) {
     const fmt = format === 'xlsx' ? 'xlsx' : 'json';
-    const file = await this.questionService.exportBackup(fmt);
+    const file = await this.questionService.exportBackup(fmt, req.user);
     res.set({
       'Content-Type': file.contentType,
       'Content-Disposition': `attachment; filename="${file.filename}"`,
@@ -253,8 +258,8 @@ export class QuestionController {
   @ApiOperation({
     summary: 'List all unique tags in the question bank with usage counts',
   })
-  getUniqueTags() {
-    return this.questionService.getUniqueTags();
+  getUniqueTags(@Req() req: any) {
+    return this.questionService.getUniqueTags(req.user);
   }
 
   @Post('tags/apply')
@@ -262,42 +267,50 @@ export class QuestionController {
   @ApiOperation({
     summary: 'Add a tag to selected questions (creates the tag on first use)',
   })
-  applyTag(@Body() dto: ApplyTagDto) {
-    return this.questionService.applyTag(dto.tag, dto.questionIds);
+  applyTag(@Body() dto: ApplyTagDto, @Req() req: any) {
+    return this.questionService.applyTag(dto.tag, dto.questionIds, req.user);
   }
 
   @Patch('tags/rename')
   @Audit('QUESTIONS', AuditAction.UPDATE)
   @ApiOperation({ summary: 'Rename a tag across every question that uses it' })
-  renameTag(@Body() dto: RenameTagDto) {
-    return this.questionService.renameTag(dto.from, dto.to);
+  renameTag(@Body() dto: RenameTagDto, @Req() req: any) {
+    return this.questionService.renameTag(dto.from, dto.to, req.user);
   }
 
   @Post('tags/delete')
   @Audit('QUESTIONS', AuditAction.DELETE)
   @ApiOperation({ summary: 'Remove a tag from every question that uses it' })
-  deleteTag(@Body() dto: DeleteTagDto) {
-    return this.questionService.deleteTag(dto.tag);
+  deleteTag(@Body() dto: DeleteTagDto, @Req() req: any) {
+    return this.questionService.deleteTag(dto.tag, req.user);
   }
 
   @Get(':id')
   @ApiOperation({ summary: 'Get bank question by ID' })
-  get(@Param('id') id: string) {
-    return this.questionService.getById(id);
+  get(@Param('id') id: string, @Req() req: any) {
+    return this.questionService.getById(id, req.user);
   }
 
   @Put(':id')
   @Audit('QUESTIONS', AuditAction.UPDATE)
   @ApiOperation({ summary: 'Update bank question (live across linked quizzes)' })
-  update(@Param('id') id: string, @Body() dto: UpdateBankQuestionDto) {
-    return this.questionService.update(id, dto);
+  update(
+    @Param('id') id: string,
+    @Body() dto: UpdateBankQuestionDto,
+    @Req() req: any,
+  ) {
+    return this.questionService.update(id, dto, req.user);
   }
 
   @Patch(':id/status')
   @Audit('QUESTIONS', AuditAction.CHANGE_STATUS)
   @ApiOperation({ summary: 'Update question status' })
-  updateStatus(@Param('id') id: string, @Body() dto: UpdateQuestionStatusDto) {
-    return this.questionService.updateStatus(id, dto.status);
+  updateStatus(
+    @Param('id') id: string,
+    @Body() dto: UpdateQuestionStatusDto,
+    @Req() req: any,
+  ) {
+    return this.questionService.updateStatus(id, dto.status, req.user);
   }
 
   @Delete(':id')
@@ -305,7 +318,7 @@ export class QuestionController {
   @CheckPolicies({ action: Action.DELETE, subject: Subject.QUIZZES })
   @Audit('QUESTIONS', AuditAction.DELETE)
   @ApiOperation({ summary: 'Permanently delete a question' })
-  delete(@Param('id') id: string) {
-    return this.questionService.delete(id);
+  delete(@Param('id') id: string, @Req() req: any) {
+    return this.questionService.delete(id, req.user);
   }
 }

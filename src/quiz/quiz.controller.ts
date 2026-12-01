@@ -63,15 +63,15 @@ export class QuizController {
 
   @Get('courses')
   @ApiOperation({ summary: 'List all courses' })
-  getCourses() {
-    return this.quizService.getCourses();
+  getCourses(@Req() req: any) {
+    return this.quizService.getCourses(req.user);
   }
 
   @Post('courses')
   @Audit('COURSES', AuditAction.CREATE)
   @ApiOperation({ summary: 'Create a new course' })
-  createCourse(@Body('title') title: string) {
-    return this.quizService.createCourse(title);
+  createCourse(@Body('title') title: string, @Req() req: any) {
+    return this.quizService.createCourse(title, req.user);
   }
 
   @Post('upload-cover')

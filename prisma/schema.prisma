@@ -208,6 +208,8 @@ model User {
   canManagePermissions Boolean @default(false)
 
   quizzesCreated     Quiz[]    @relation("QuizCreator")
+  coursesCreated     Course[]  @relation("CourseCreator")
+  modulesCreated     Module[]  @relation("ModuleCreator")
   questionsCreated   Question[] @relation("QuestionCreator")
   quizAttempts       QuizAttempt[] @relation("StudentAttempts")
   paymentOrders      PaymentOrder[]
@@ -591,12 +593,15 @@ model Course {
   status      CourseStatus @default(Draft)
   /// Fallback catalog / home order when homepage config has no category list.
   sortOrder   Int          @default(0) @map("sort_order")
+  createdById String?      @map("created_by") @db.Uuid
+  createdBy   User?        @relation("CourseCreator", fields: [createdById], references: [id], onDelete: SetNull)
   createdAt   DateTime     @default(now()) @map("created_at")
   updatedAt   DateTime     @updatedAt @map("updated_at")
   quizzes     Quiz[]
   modules     Module[]
   classBatches ClassBatch[]
 
+  @@index([createdById])
   @@map("courses")
 }
 
@@ -608,6 +613,8 @@ model Module {
   description Json?
   status      CourseStatus @default(Draft)
   sortOrder   Int          @default(0) @map("sort_order")
+  createdById String?      @map("created_by") @db.Uuid
+  createdBy   User?        @relation("ModuleCreator", fields: [createdById], references: [id], onDelete: SetNull)
   createdAt   DateTime     @default(now()) @map("created_at")
   updatedAt   DateTime     @updatedAt @map("updated_at")
   quizzes     Quiz[]
@@ -615,6 +622,7 @@ model Module {
   lessons     Lesson[]
 
   @@index([courseId])
+  @@index([createdById])
   @@map("modules")
 }
 

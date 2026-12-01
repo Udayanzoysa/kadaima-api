@@ -8,6 +8,7 @@ import {
   Post,
   Put,
   Query,
+  Req,
   Res,
   StreamableFile,
   UploadedFile,
@@ -63,6 +64,7 @@ export class CourseController {
   @ApiQuery({ name: 'page', required: false, type: Number })
   @ApiQuery({ name: 'pageSize', required: false, type: Number })
   listCourses(
+    @Req() req: any,
     @Query('status') status?: CourseStatus,
     @Query('search') search?: string,
     @Query('page') page?: string,
@@ -70,21 +72,24 @@ export class CourseController {
   ) {
     const searchTerm = search?.trim() || undefined;
     if (page === undefined && pageSize === undefined) {
-      return this.courseService.listCourses(status, { search: searchTerm });
+      return this.courseService.listCourses(status, { search: searchTerm }, req.user);
     }
-    return this.courseService.listCoursesPaginated({
-      status,
-      search: searchTerm,
-      page: page ? Number(page) : 1,
-      pageSize: pageSize ? Number(pageSize) : 10,
-    });
+    return this.courseService.listCoursesPaginated(
+      {
+        status,
+        search: searchTerm,
+        page: page ? Number(page) : 1,
+        pageSize: pageSize ? Number(pageSize) : 10,
+      },
+      req.user,
+    );
   }
 
   @Patch('bulk/status')
   @Audit('COURSES', AuditAction.CHANGE_STATUS)
   @ApiOperation({ summary: 'Bulk update course status' })
-  bulkUpdateCourseStatus(@Body() dto: BulkUpdateCourseStatusDto) {
-    return this.courseService.bulkUpdateCourseStatus(dto.ids, dto.status);
+  bulkUpdateCourseStatus(@Body() dto: BulkUpdateCourseStatusDto, @Req() req: any) {
+    return this.courseService.bulkUpdateCourseStatus(dto.ids, dto.status, req.user);
   }
 
   @Post('bulk/delete')
@@ -94,8 +99,8 @@ export class CourseController {
   @ApiOperation({
     summary: 'Permanently delete courses (cascades modules/quizzes)',
   })
-  bulkDeleteCourses(@Body() dto: BulkCourseIdsDto) {
-    return this.courseService.bulkDeleteCourses(dto.ids);
+  bulkDeleteCourses(@Body() dto: BulkCourseIdsDto, @Req() req: any) {
+    return this.courseService.bulkDeleteCourses(dto.ids, req.user);
   }
 
   @Get('export')
@@ -103,10 +108,11 @@ export class CourseController {
   @ApiQuery({ name: 'format', required: false, enum: ['json', 'xlsx'] })
   async exportBackup(
     @Query('format') format: string | undefined,
+    @Req() req: any,
     @Res({ passthrough: true }) res: Response,
   ) {
     const fmt = format === 'xlsx' ? 'xlsx' : 'json';
-    const file = await this.courseService.exportBackup(fmt);
+    const file = await this.courseService.exportBackup(fmt, req.user);
     res.set({
       'Content-Type': file.contentType,
       'Content-Disposition': `attachment; filename="${file.filename}"`,
@@ -131,35 +137,39 @@ export class CourseController {
       limits: { fileSize: 20 * 1024 * 1024 },
     }),
   )
-  importBackup(@UploadedFile() file: Express.Multer.File) {
-    return this.courseService.importBackup(file);
+  importBackup(@UploadedFile() file: Express.Multer.File, @Req() req: any) {
+    return this.courseService.importBackup(file, req.user);
   }
 
   @Post()
   @Audit('COURSES', AuditAction.CREATE)
   @ApiOperation({ summary: 'Create a multi-lingual course' })
-  createCourse(@Body() dto: CreateCourseDto) {
-    return this.courseService.createCourse(dto);
+  createCourse(@Body() dto: CreateCourseDto, @Req() req: any) {
+    return this.courseService.createCourse(dto, req.user);
   }
 
   @Get(':id')
   @ApiOperation({ summary: 'Get course by ID with modules' })
-  getCourse(@Param('id') id: string) {
-    return this.courseService.getCourse(id);
+  getCourse(@Param('id') id: string, @Req() req: any) {
+    return this.courseService.getCourse(id, req.user);
   }
 
   @Put(':id')
   @Audit('COURSES', AuditAction.UPDATE)
   @ApiOperation({ summary: 'Update course details' })
-  updateCourse(@Param('id') id: string, @Body() dto: UpdateCourseDto) {
-    return this.courseService.updateCourse(id, dto);
+  updateCourse(@Param('id') id: string, @Body() dto: UpdateCourseDto, @Req() req: any) {
+    return this.courseService.updateCourse(id, dto, req.user);
   }
 
   @Patch(':id/status')
   @Audit('COURSES', AuditAction.CHANGE_STATUS)
   @ApiOperation({ summary: 'Update course status (Draft / Published / Archived)' })
-  updateCourseStatus(@Param('id') id: string, @Body() dto: UpdateCourseStatusDto) {
-    return this.courseService.updateCourseStatus(id, dto.status);
+  updateCourseStatus(
+    @Param('id') id: string,
+    @Body() dto: UpdateCourseStatusDto,
+    @Req() req: any,
+  ) {
+    return this.courseService.updateCourseStatus(id, dto.status, req.user);
   }
 
   @Delete(':id')
@@ -167,8 +177,8 @@ export class CourseController {
   @CheckPolicies({ action: Action.DELETE, subject: Subject.QUIZZES })
   @Audit('COURSES', AuditAction.DELETE)
   @ApiOperation({ summary: 'Permanently delete a course (cascades modules/quizzes)' })
-  deleteCourse(@Param('id') id: string) {
-    return this.courseService.deleteCourse(id);
+  deleteCourse(@Param('id') id: string, @Req() req: any) {
+    return this.courseService.deleteCourse(id, req.user);
   }
 
   @Get(':courseId/modules')
@@ -184,6 +194,7 @@ export class CourseController {
   @ApiQuery({ name: 'pageSize', required: false, type: Number })
   listModules(
     @Param('courseId') courseId: string,
+    @Req() req: any,
     @Query('status') status?: CourseStatus,
     @Query('search') search?: string,
     @Query('page') page?: string,
@@ -191,16 +202,23 @@ export class CourseController {
   ) {
     const searchTerm = search?.trim() || undefined;
     if (page === undefined && pageSize === undefined) {
-      return this.courseService.listModules(courseId, status, {
-        search: searchTerm,
-      });
+      return this.courseService.listModules(
+        courseId,
+        status,
+        { search: searchTerm },
+        req.user,
+      );
     }
-    return this.courseService.listModulesPaginated(courseId, {
-      status,
-      search: searchTerm,
-      page: page ? Number(page) : 1,
-      pageSize: pageSize ? Number(pageSize) : 10,
-    });
+    return this.courseService.listModulesPaginated(
+      courseId,
+      {
+        status,
+        search: searchTerm,
+        page: page ? Number(page) : 1,
+        pageSize: pageSize ? Number(pageSize) : 10,
+      },
+      req.user,
+    );
   }
 
   @Patch(':courseId/modules/bulk/status')
@@ -209,11 +227,13 @@ export class CourseController {
   bulkUpdateModuleStatus(
     @Param('courseId') courseId: string,
     @Body() dto: BulkUpdateModuleStatusDto,
+    @Req() req: any,
   ) {
     return this.courseService.bulkUpdateModuleStatus(
       courseId,
       dto.ids,
       dto.status,
+      req.user,
     );
   }
 
@@ -225,8 +245,9 @@ export class CourseController {
   bulkDeleteModules(
     @Param('courseId') courseId: string,
     @Body() dto: BulkModuleIdsDto,
+    @Req() req: any,
   ) {
-    return this.courseService.bulkDeleteModules(courseId, dto.ids);
+    return this.courseService.bulkDeleteModules(courseId, dto.ids, req.user);
   }
 
   @Get(':courseId/modules/export')
@@ -235,10 +256,11 @@ export class CourseController {
   async exportModulesBackup(
     @Param('courseId') courseId: string,
     @Query('format') format: string | undefined,
+    @Req() req: any,
     @Res({ passthrough: true }) res: Response,
   ) {
     const fmt = format === 'xlsx' ? 'xlsx' : 'json';
-    const file = await this.courseService.exportModulesBackup(courseId, fmt);
+    const file = await this.courseService.exportModulesBackup(courseId, fmt, req.user);
     res.set({
       'Content-Type': file.contentType,
       'Content-Disposition': `attachment; filename="${file.filename}"`,
@@ -266,8 +288,9 @@ export class CourseController {
   importModulesBackup(
     @Param('courseId') courseId: string,
     @UploadedFile() file: Express.Multer.File,
+    @Req() req: any,
   ) {
-    return this.courseService.importModulesBackup(courseId, file);
+    return this.courseService.importModulesBackup(courseId, file, req.user);
   }
 
   @Post(':courseId/modules')
@@ -276,8 +299,9 @@ export class CourseController {
   createModule(
     @Param('courseId') courseId: string,
     @Body() dto: CreateModuleDto,
+    @Req() req: any,
   ) {
-    return this.courseService.createModule(courseId, dto);
+    return this.courseService.createModule(courseId, dto, req.user);
   }
 
   @Get(':courseId/modules/:id')
@@ -285,8 +309,9 @@ export class CourseController {
   getModule(
     @Param('courseId') courseId: string,
     @Param('id') id: string,
+    @Req() req: any,
   ) {
-    return this.courseService.getModule(courseId, id);
+    return this.courseService.getModule(courseId, id, req.user);
   }
 
   @Put(':courseId/modules/:id')
@@ -296,8 +321,9 @@ export class CourseController {
     @Param('courseId') courseId: string,
     @Param('id') id: string,
     @Body() dto: UpdateModuleDto,
+    @Req() req: any,
   ) {
-    return this.courseService.updateModule(courseId, id, dto);
+    return this.courseService.updateModule(courseId, id, dto, req.user);
   }
 
   @Patch(':courseId/modules/:id/status')
@@ -307,8 +333,9 @@ export class CourseController {
     @Param('courseId') courseId: string,
     @Param('id') id: string,
     @Body() dto: UpdateModuleStatusDto,
+    @Req() req: any,
   ) {
-    return this.courseService.updateModuleStatus(courseId, id, dto.status);
+    return this.courseService.updateModuleStatus(courseId, id, dto.status, req.user);
   }
 
   @Delete(':courseId/modules/:id')
@@ -319,7 +346,8 @@ export class CourseController {
   deleteModule(
     @Param('courseId') courseId: string,
     @Param('id') id: string,
+    @Req() req: any,
   ) {
-    return this.courseService.deleteModule(courseId, id);
+    return this.courseService.deleteModule(courseId, id, req.user);
   }
 }

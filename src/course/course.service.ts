@@ -1,11 +1,13 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 import * as XLSX from 'xlsx';
-import { CourseStatus, Prisma } from '@prisma/client';
+import { CourseStatus, Prisma, Role } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { isPlatformOwner } from '../common/platform-owner';
 import {
   CreateCourseDto,
   CreateModuleDto,
@@ -44,36 +46,73 @@ function toJson(value: { en: string; si: string; ta: string }): Prisma.InputJson
   return value as Prisma.InputJsonValue;
 }
 
+export interface CourseActor {
+  id: string;
+  email?: string | null;
+  role?: Role | string | null;
+  team?: string | null;
+}
+
 @Injectable()
 export class CourseService {
   constructor(private prisma: PrismaService) {}
 
+  private isAdmin(actor?: CourseActor): boolean {
+    return Boolean(actor && isPlatformOwner(actor));
+  }
+
+  private assertNotStudent(actor?: CourseActor) {
+    if (actor?.team === 'Student') {
+      throw new ForbiddenException('Students cannot manage courses or modules.');
+    }
+  }
+
+  private ownerFilter(actor?: CourseActor): { createdById?: string } {
+    if (!actor || this.isAdmin(actor)) return {};
+    return { createdById: actor.id };
+  }
+
   async listCourses(
     status?: CourseStatus,
     filters?: { search?: string },
+    actor?: CourseActor,
   ) {
-    const where = await this.buildCourseWhere({ status, search: filters?.search });
+    this.assertNotStudent(actor);
+    const where = await this.buildCourseWhere({ status, search: filters?.search }, actor);
+    const modCountFilter = this.isAdmin(actor)
+      ? true
+      : ({ where: { createdById: actor?.id ?? '' } } as const);
     return this.prisma.course.findMany({
       where,
       orderBy: { createdAt: 'desc' },
       include: {
-        _count: { select: { quizzes: true, modules: true } },
+        _count: { select: { quizzes: true, modules: modCountFilter } },
       },
     });
   }
 
-  async listCoursesPaginated(opts: {
-    status?: CourseStatus;
-    search?: string;
-    page?: number;
-    pageSize?: number;
-  }) {
+  async listCoursesPaginated(
+    opts: {
+      status?: CourseStatus;
+      search?: string;
+      page?: number;
+      pageSize?: number;
+    },
+    actor?: CourseActor,
+  ) {
+    this.assertNotStudent(actor);
     const page = Math.max(1, opts.page ?? 1);
     const pageSize = Math.min(100, Math.max(1, opts.pageSize ?? 10));
-    const where = await this.buildCourseWhere({
-      status: opts.status,
-      search: opts.search,
-    });
+    const where = await this.buildCourseWhere(
+      {
+        status: opts.status,
+        search: opts.search,
+      },
+      actor,
+    );
+    const modCountFilter = this.isAdmin(actor)
+      ? true
+      : ({ where: { createdById: actor?.id ?? '' } } as const);
 
     const [total, items] = await Promise.all([
       this.prisma.course.count({ where }),
@@ -83,7 +122,7 @@ export class CourseService {
         skip: (page - 1) * pageSize,
         take: pageSize,
         include: {
-          _count: { select: { quizzes: true, modules: true } },
+          _count: { select: { quizzes: true, modules: modCountFilter } },
         },
       }),
     ]);
@@ -97,11 +136,14 @@ export class CourseService {
     };
   }
 
-  private async buildCourseWhere(filters: {
-    status?: CourseStatus;
-    search?: string;
-  }): Promise<Prisma.CourseWhereInput> {
-    const where: Prisma.CourseWhereInput = {};
+  private async buildCourseWhere(
+    filters: {
+      status?: CourseStatus;
+      search?: string;
+    },
+    actor?: CourseActor,
+  ): Promise<Prisma.CourseWhereInput> {
+    const where: Prisma.CourseWhereInput = { ...this.ownerFilter(actor) };
     if (filters.status) where.status = filters.status;
 
     const matchIds = await findIdsByLocalizedTitle(
@@ -114,20 +156,26 @@ export class CourseService {
     return where;
   }
 
-  async bulkUpdateCourseStatus(ids: string[], status: CourseStatus) {
+  async bulkUpdateCourseStatus(
+    ids: string[],
+    status: CourseStatus,
+    actor?: CourseActor,
+  ) {
+    this.assertNotStudent(actor);
     if (!ids.length) throw new BadRequestException('No course IDs provided');
     const result = await this.prisma.course.updateMany({
-      where: { id: { in: ids } },
+      where: { id: { in: ids }, ...this.ownerFilter(actor) },
       data: { status },
     });
     return { updated: result.count, status };
   }
 
-  async bulkDeleteCourses(ids: string[]) {
+  async bulkDeleteCourses(ids: string[], actor?: CourseActor) {
+    this.assertNotStudent(actor);
     if (!ids.length) throw new BadRequestException('No course IDs provided');
 
     const courses = await this.prisma.course.findMany({
-      where: { id: { in: ids } },
+      where: { id: { in: ids }, ...this.ownerFilter(actor) },
       select: { id: true },
     });
 
@@ -140,19 +188,34 @@ export class CourseService {
     return { deleted, archived: 0, total: courses.length };
   }
 
-  async getCourse(id: string) {
+  async getCourse(id: string, actor?: CourseActor) {
+    this.assertNotStudent(actor);
     const course = await this.prisma.course.findUnique({
       where: { id },
       include: {
-        modules: { orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }] },
-        _count: { select: { quizzes: true, modules: true } },
+        modules: {
+          where: this.ownerFilter(actor),
+          orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+        },
+        _count: {
+          select: {
+            quizzes: true,
+            modules: this.isAdmin(actor)
+              ? true
+              : { where: { createdById: actor?.id ?? '' } },
+          },
+        },
       },
     });
     if (!course) throw new NotFoundException('Course not found');
+    if (actor && !this.isAdmin(actor) && course.createdById !== actor.id) {
+      throw new ForbiddenException('You can only access courses you created.');
+    }
     return course;
   }
 
-  async createCourse(dto: CreateCourseDto) {
+  async createCourse(dto: CreateCourseDto, actor?: CourseActor) {
+    this.assertNotStudent(actor);
     return this.prisma.course.create({
       data: {
         title: toJson(dto.title),
@@ -160,6 +223,7 @@ export class CourseService {
         seoTitle: normalizeSeoField(dto.seoTitle),
         seoDescription: normalizeSeoField(dto.seoDescription),
         status: dto.status ?? CourseStatus.Draft,
+        createdById: actor?.id ?? null,
       },
       include: {
         _count: { select: { quizzes: true, modules: true } },
@@ -167,8 +231,8 @@ export class CourseService {
     });
   }
 
-  async updateCourse(id: string, dto: UpdateCourseDto) {
-    await this.ensureCourse(id);
+  async updateCourse(id: string, dto: UpdateCourseDto, actor?: CourseActor) {
+    await this.ensureCourse(id, actor);
     return this.prisma.course.update({
       where: { id },
       data: {
@@ -190,8 +254,12 @@ export class CourseService {
     });
   }
 
-  async updateCourseStatus(id: string, status: CourseStatus) {
-    await this.ensureCourse(id);
+  async updateCourseStatus(
+    id: string,
+    status: CourseStatus,
+    actor?: CourseActor,
+  ) {
+    await this.ensureCourse(id, actor);
     return this.prisma.course.update({
       where: { id },
       data: { status },
@@ -202,9 +270,8 @@ export class CourseService {
   }
 
   /** Permanently deletes a course (cascades modules + quizzes). */
-  async deleteCourse(id: string) {
-    const course = await this.prisma.course.findUnique({ where: { id } });
-    if (!course) throw new NotFoundException('Course not found');
+  async deleteCourse(id: string, actor?: CourseActor) {
+    await this.ensureCourse(id, actor);
 
     await this.prisma.course.delete({ where: { id } });
     return { deleted: true, id };
@@ -214,12 +281,17 @@ export class CourseService {
     courseId: string,
     status?: CourseStatus,
     filters?: { search?: string },
+    actor?: CourseActor,
   ) {
-    await this.ensureCourse(courseId);
-    const where = await this.buildModuleWhere(courseId, {
-      status,
-      search: filters?.search,
-    });
+    await this.ensureCourse(courseId, actor);
+    const where = await this.buildModuleWhere(
+      courseId,
+      {
+        status,
+        search: filters?.search,
+      },
+      actor,
+    );
     return this.prisma.module.findMany({
       where,
       orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
@@ -234,14 +306,19 @@ export class CourseService {
       page?: number;
       pageSize?: number;
     },
+    actor?: CourseActor,
   ) {
-    await this.ensureCourse(courseId);
+    await this.ensureCourse(courseId, actor);
     const page = Math.max(1, opts.page ?? 1);
     const pageSize = Math.min(100, Math.max(1, opts.pageSize ?? 10));
-    const where = await this.buildModuleWhere(courseId, {
-      status: opts.status,
-      search: opts.search,
-    });
+    const where = await this.buildModuleWhere(
+      courseId,
+      {
+        status: opts.status,
+        search: opts.search,
+      },
+      actor,
+    );
 
     const [total, items] = await Promise.all([
       this.prisma.module.count({ where }),
@@ -265,8 +342,12 @@ export class CourseService {
   private async buildModuleWhere(
     courseId: string,
     filters: { status?: CourseStatus; search?: string },
+    actor?: CourseActor,
   ): Promise<Prisma.ModuleWhereInput> {
-    const where: Prisma.ModuleWhereInput = { courseId };
+    const where: Prisma.ModuleWhereInput = {
+      courseId,
+      ...this.ownerFilter(actor),
+    };
     if (filters.status) where.status = filters.status;
 
     const matchIds = await findIdsByLocalizedTitle(
@@ -283,35 +364,48 @@ export class CourseService {
     courseId: string,
     ids: string[],
     status: CourseStatus,
+    actor?: CourseActor,
   ) {
     if (!ids.length) throw new BadRequestException('No module IDs provided');
-    await this.ensureCourse(courseId);
+    await this.ensureCourse(courseId, actor);
     const result = await this.prisma.module.updateMany({
-      where: { id: { in: ids }, courseId },
+      where: { id: { in: ids }, courseId, ...this.ownerFilter(actor) },
       data: { status },
     });
     return { updated: result.count, status };
   }
 
-  async bulkDeleteModules(courseId: string, ids: string[]) {
+  async bulkDeleteModules(
+    courseId: string,
+    ids: string[],
+    actor?: CourseActor,
+  ) {
     if (!ids.length) throw new BadRequestException('No module IDs provided');
-    await this.ensureCourse(courseId);
+    await this.ensureCourse(courseId, actor);
     const result = await this.prisma.module.deleteMany({
-      where: { id: { in: ids }, courseId },
+      where: { id: { in: ids }, courseId, ...this.ownerFilter(actor) },
     });
     return { deleted: result.count, archived: 0, total: result.count };
   }
 
-  async getModule(courseId: string, id: string) {
+  async getModule(courseId: string, id: string, actor?: CourseActor) {
+    await this.ensureCourse(courseId, actor);
     const mod = await this.prisma.module.findFirst({
       where: { id, courseId },
     });
     if (!mod) throw new NotFoundException('Module not found');
+    if (actor && !this.isAdmin(actor) && mod.createdById !== actor.id) {
+      throw new ForbiddenException('You can only access modules you created.');
+    }
     return mod;
   }
 
-  async createModule(courseId: string, dto: CreateModuleDto) {
-    await this.ensureCourse(courseId);
+  async createModule(
+    courseId: string,
+    dto: CreateModuleDto,
+    actor?: CourseActor,
+  ) {
+    await this.ensureCourse(courseId, actor);
     return this.prisma.module.create({
       data: {
         courseId,
@@ -319,12 +413,18 @@ export class CourseService {
         description: dto.description ? toJson(dto.description) : undefined,
         status: dto.status ?? CourseStatus.Draft,
         sortOrder: dto.sortOrder ?? 0,
+        createdById: actor?.id ?? null,
       },
     });
   }
 
-  async updateModule(courseId: string, id: string, dto: UpdateModuleDto) {
-    await this.getModule(courseId, id);
+  async updateModule(
+    courseId: string,
+    id: string,
+    dto: UpdateModuleDto,
+    actor?: CourseActor,
+  ) {
+    await this.getModule(courseId, id, actor);
     return this.prisma.module.update({
       where: { id },
       data: {
@@ -342,31 +442,49 @@ export class CourseService {
     });
   }
 
-  async updateModuleStatus(courseId: string, id: string, status: CourseStatus) {
-    await this.getModule(courseId, id);
+  async updateModuleStatus(
+    courseId: string,
+    id: string,
+    status: CourseStatus,
+    actor?: CourseActor,
+  ) {
+    await this.getModule(courseId, id, actor);
     return this.prisma.module.update({
       where: { id },
       data: { status },
     });
   }
 
-  async deleteModule(courseId: string, id: string) {
-    await this.getModule(courseId, id);
+  async deleteModule(courseId: string, id: string, actor?: CourseActor) {
+    await this.getModule(courseId, id, actor);
     await this.prisma.module.delete({ where: { id } });
     return { deleted: true };
   }
 
-  private async ensureCourse(id: string) {
+  private async ensureCourse(id: string, actor?: CourseActor) {
+    this.assertNotStudent(actor);
     const course = await this.prisma.course.findUnique({ where: { id } });
     if (!course) throw new NotFoundException('Course not found');
+    if (actor && !this.isAdmin(actor) && course.createdById !== actor.id) {
+      throw new ForbiddenException('You can only access courses you created.');
+    }
     return course;
   }
 
-  async exportBackup(format: 'json' | 'xlsx' = 'json') {
+  async exportBackup(
+    format: 'json' | 'xlsx' = 'json',
+    actor?: CourseActor,
+  ) {
+    this.assertNotStudent(actor);
+    const ownerWhere = this.ownerFilter(actor);
     const courses = await this.prisma.course.findMany({
+      where: ownerWhere,
       orderBy: { createdAt: 'asc' },
       include: {
-        modules: { orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }] },
+        modules: {
+          where: ownerWhere,
+          orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
+        },
       },
     });
 
@@ -523,7 +641,8 @@ export class CourseService {
     });
   }
 
-  async importBackup(file: Express.Multer.File) {
+  async importBackup(file: Express.Multer.File, actor?: CourseActor) {
+    this.assertNotStudent(actor);
     if (!file?.buffer?.length) {
       throw new BadRequestException('Backup file is required');
     }
@@ -559,7 +678,7 @@ export class CourseService {
           seoDescription: item.seoDescription ?? null,
           status: item.status ?? CourseStatus.Draft,
         };
-        const course = await this.createCourse(courseDto);
+        const course = await this.createCourse(courseDto, actor);
         created += 1;
 
         const modules = item.modules ?? [];
@@ -573,7 +692,7 @@ export class CourseService {
             status: mod.status ?? CourseStatus.Draft,
             sortOrder: mod.sortOrder ?? mi,
           };
-          await this.createModule(course.id, moduleDto);
+          await this.createModule(course.id, moduleDto, actor);
           modulesCreated += 1;
         }
       } catch (err) {
@@ -591,10 +710,14 @@ export class CourseService {
     };
   }
 
-  async exportModulesBackup(courseId: string, format: 'json' | 'xlsx' = 'json') {
-    await this.getCourse(courseId);
+  async exportModulesBackup(
+    courseId: string,
+    format: 'json' | 'xlsx' = 'json',
+    actor?: CourseActor,
+  ) {
+    await this.getCourse(courseId, actor);
     const modules = await this.prisma.module.findMany({
-      where: { courseId },
+      where: { courseId, ...this.ownerFilter(actor) },
       orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }],
     });
 
@@ -683,8 +806,12 @@ export class CourseService {
     });
   }
 
-  async importModulesBackup(courseId: string, file: Express.Multer.File) {
-    await this.getCourse(courseId);
+  async importModulesBackup(
+    courseId: string,
+    file: Express.Multer.File,
+    actor?: CourseActor,
+  ) {
+    await this.getCourse(courseId, actor);
     if (!file?.buffer?.length) {
       throw new BadRequestException('Backup file is required');
     }
@@ -718,7 +845,7 @@ export class CourseService {
           status: item.status ?? CourseStatus.Draft,
           sortOrder: item.sortOrder ?? i,
         };
-        await this.createModule(courseId, dto);
+        await this.createModule(courseId, dto, actor);
         created += 1;
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Unknown error';

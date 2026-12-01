@@ -1,10 +1,12 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 import * as XLSX from 'xlsx';
 import { PrismaService } from '../prisma/prisma.service';
+import { isPlatformOwner } from '../common/platform-owner';
 import {
   CreateBankQuestionDto,
   UpdateBankQuestionDto,
@@ -14,6 +16,7 @@ import {
   Prisma,
   QuestionStatus,
   QuestionType,
+  Role,
 } from '@prisma/client';
 import {
   parseQuestionConfig,
@@ -81,22 +84,41 @@ const LIST_INCLUDE = {
   },
 } satisfies Prisma.QuestionInclude;
 
+export interface QuestionActor {
+  id: string;
+  email?: string | null;
+  role?: Role | string | null;
+  team?: string | null;
+}
+
 @Injectable()
 export class QuestionService {
   constructor(private prisma: PrismaService) {}
 
-  /**
-   * Text and language filters both have to reach into the localized `questionText`
-   * JSON, which Prisma cannot do case-insensitively (JsonFilterBase has no `mode`).
-   * Resolve them with one raw id query and feed the result into the normal Prisma
-   * query, so no denormalized column has to be kept in sync across write paths.
-   *
-   * Returns null when neither filter is active.
-   */
+  private isAdmin(actor?: QuestionActor): boolean {
+    return Boolean(actor && isPlatformOwner(actor));
+  }
+
+  private assertNotStudent(actor?: QuestionActor) {
+    if (actor?.team === 'Student') {
+      throw new ForbiddenException('Students cannot manage the question bank.');
+    }
+  }
+
+  private ownerFilter(actor?: QuestionActor): { createdById?: string } {
+    if (!actor || this.isAdmin(actor)) return {};
+    return { createdById: actor.id };
+  }
+
   private async findTextMatchIds(
     filters: Pick<QuestionListFilters, 'search' | 'language'>,
+    actor?: QuestionActor,
   ): Promise<string[] | null> {
     const conditions: Prisma.Sql[] = [];
+
+    if (actor && !this.isAdmin(actor)) {
+      conditions.push(Prisma.sql`created_by = ${actor.id}::uuid`);
+    }
 
     const term = filters.search?.trim();
     if (term) {
@@ -131,7 +153,8 @@ export class QuestionService {
       }
     }
 
-    if (!conditions.length) return null;
+    const hasSearchOrLang = Boolean(term || filters.language);
+    if (!hasSearchOrLang) return null;
 
     const rows = await this.prisma.$queryRaw<Array<{ id: string }>>`
       SELECT id::text AS id FROM questions
@@ -142,8 +165,9 @@ export class QuestionService {
 
   private async buildListWhere(
     filters: QuestionListFilters,
+    actor?: QuestionActor,
   ): Promise<Prisma.QuestionWhereInput> {
-    const where: Prisma.QuestionWhereInput = {};
+    const where: Prisma.QuestionWhereInput = { ...this.ownerFilter(actor) };
     if (filters.status) where.status = filters.status;
     if (filters.tag) where.tags = { has: filters.tag };
 
@@ -153,14 +177,19 @@ export class QuestionService {
       where.quizLinks = { some: { quizId: filters.quizId } };
     }
 
-    const matchIds = await this.findTextMatchIds(filters);
+    const matchIds = await this.findTextMatchIds(filters, actor);
     if (matchIds !== null) where.id = { in: matchIds };
 
     return where;
   }
 
-  async list(status?: QuestionStatus, filters?: Omit<QuestionListFilters, 'status'>) {
-    const where = await this.buildListWhere({ ...filters, status });
+  async list(
+    status?: QuestionStatus,
+    filters?: Omit<QuestionListFilters, 'status'>,
+    actor?: QuestionActor,
+  ) {
+    this.assertNotStudent(actor);
+    const where = await this.buildListWhere({ ...filters, status }, actor);
 
     return this.prisma.question.findMany({
       where,
@@ -171,11 +200,13 @@ export class QuestionService {
 
   async listPaginated(
     opts: QuestionListFilters & { page?: number; pageSize?: number },
+    actor?: QuestionActor,
   ) {
+    this.assertNotStudent(actor);
     const page = Math.max(1, opts.page ?? 1);
     const pageSize = Math.min(100, Math.max(1, opts.pageSize ?? 10));
 
-    const where = await this.buildListWhere(opts);
+    const where = await this.buildListWhere(opts, actor);
 
     const [total, items] = await Promise.all([
       this.prisma.question.count({ where }),
@@ -201,13 +232,21 @@ export class QuestionService {
    * Distinct tags across the bank with usage counts.
    * Tags only exist as values inside `questions.tags` arrays — there is no catalog table.
    */
-  async getUniqueTags(): Promise<Array<{ tag: string; count: number }>> {
+  async getUniqueTags(
+    actor?: QuestionActor,
+  ): Promise<Array<{ tag: string; count: number }>> {
+    this.assertNotStudent(actor);
+    const ownerClause =
+      actor && !this.isAdmin(actor)
+        ? Prisma.sql`AND created_by = ${actor.id}::uuid`
+        : Prisma.empty;
     const rows = await this.prisma.$queryRaw<
       Array<{ tag: string; count: bigint | number }>
     >(Prisma.sql`
       SELECT t AS tag, COUNT(*)::int AS count
       FROM questions, unnest(tags) AS t
       WHERE COALESCE(btrim(t), '') <> ''
+      ${ownerClause}
       GROUP BY t
       ORDER BY t ASC
     `);
@@ -230,12 +269,18 @@ export class QuestionService {
    * Rename a tag on every question that has it. If `to` already exists on a row,
    * the old name is removed and duplicates are collapsed.
    */
-  async renameTag(fromRaw: string, toRaw: string) {
+  async renameTag(fromRaw: string, toRaw: string, actor?: QuestionActor) {
+    this.assertNotStudent(actor);
     const from = this.normalizeTagName(fromRaw);
     const to = this.normalizeTagName(toRaw);
     if (from === to) {
       return { updated: 0, from, to };
     }
+
+    const ownerClause =
+      actor && !this.isAdmin(actor)
+        ? Prisma.sql`AND created_by = ${actor.id}::uuid`
+        : Prisma.empty;
 
     // Single round-trip: map `from` → `to`, then collapse duplicates.
     const result = await this.prisma.$executeRaw(Prisma.sql`
@@ -248,18 +293,26 @@ export class QuestionService {
         FROM unnest(tags) AS t
       )
       WHERE ${from} = ANY(tags)
+      ${ownerClause}
     `);
 
     return { updated: result, from, to };
   }
 
   /** Strip a tag from every question that carries it. */
-  async deleteTag(tagRaw: string) {
+  async deleteTag(tagRaw: string, actor?: QuestionActor) {
+    this.assertNotStudent(actor);
     const tag = this.normalizeTagName(tagRaw);
+    const ownerClause =
+      actor && !this.isAdmin(actor)
+        ? Prisma.sql`AND created_by = ${actor.id}::uuid`
+        : Prisma.empty;
+
     const result = await this.prisma.$executeRaw(Prisma.sql`
       UPDATE questions
       SET tags = array_remove(tags, ${tag})
       WHERE ${tag} = ANY(tags)
+      ${ownerClause}
     `);
     return { removed: result, tag };
   }
@@ -268,37 +321,50 @@ export class QuestionService {
    * Attach a tag to the given questions (creates the tag on first use).
    * Idempotent per question — already-tagged rows are left unchanged.
    */
-  async applyTag(tagRaw: string, questionIds: string[]) {
+  async applyTag(tagRaw: string, questionIds: string[], actor?: QuestionActor) {
+    this.assertNotStudent(actor);
     const tag = this.normalizeTagName(tagRaw);
     const ids = [...new Set(questionIds.filter(Boolean))];
     if (!ids.length) {
       throw new BadRequestException('Select at least one question');
     }
 
+    const ownerClause =
+      actor && !this.isAdmin(actor)
+        ? Prisma.sql`AND created_by = ${actor.id}::uuid`
+        : Prisma.empty;
+
     const result = await this.prisma.$executeRaw(Prisma.sql`
       UPDATE questions
       SET tags = array_append(tags, ${tag})
       WHERE id IN (${Prisma.join(ids.map((id) => Prisma.sql`${id}::uuid`))})
         AND NOT (${tag} = ANY(tags))
+        ${ownerClause}
     `);
 
     return { updated: result, tag, requested: ids.length };
   }
 
-  async bulkUpdateStatus(ids: string[], status: QuestionStatus) {
+  async bulkUpdateStatus(
+    ids: string[],
+    status: QuestionStatus,
+    actor?: QuestionActor,
+  ) {
+    this.assertNotStudent(actor);
     if (!ids.length) throw new BadRequestException('No question IDs provided');
     const result = await this.prisma.question.updateMany({
-      where: { id: { in: ids } },
+      where: { id: { in: ids }, ...this.ownerFilter(actor) },
       data: { status },
     });
     return { updated: result.count, status };
   }
 
-  async bulkDelete(ids: string[]) {
+  async bulkDelete(ids: string[], actor?: QuestionActor) {
+    this.assertNotStudent(actor);
     if (!ids.length) throw new BadRequestException('No question IDs provided');
 
     const questions = await this.prisma.question.findMany({
-      where: { id: { in: ids } },
+      where: { id: { in: ids }, ...this.ownerFilter(actor) },
       select: { id: true },
     });
 
@@ -311,7 +377,8 @@ export class QuestionService {
     return { deleted, archived: 0, total: questions.length };
   }
 
-  async getById(id: string) {
+  async getById(id: string, actor?: QuestionActor) {
+    this.assertNotStudent(actor);
     const question = await this.prisma.question.findUnique({
       where: { id },
       include: {
@@ -326,6 +393,9 @@ export class QuestionService {
       },
     });
     if (!question) throw new NotFoundException('Question not found');
+    if (actor && !this.isAdmin(actor) && question.createdById !== actor.id) {
+      throw new ForbiddenException('You can only access questions you created.');
+    }
     return question;
   }
 
@@ -407,12 +477,20 @@ export class QuestionService {
     });
   }
 
-  async update(id: string, dto: UpdateBankQuestionDto) {
+  async update(
+    id: string,
+    dto: UpdateBankQuestionDto,
+    actor?: QuestionActor,
+  ) {
+    this.assertNotStudent(actor);
     const existing = await this.prisma.question.findUnique({
       where: { id },
       include: { choices: true },
     });
     if (!existing) throw new NotFoundException('Question not found');
+    if (actor && !this.isAdmin(actor) && existing.createdById !== actor.id) {
+      throw new ForbiddenException('You can only modify questions you created.');
+    }
 
     const type = dto.type ?? existing.type;
     const choices = dto.choices;
@@ -492,9 +570,17 @@ export class QuestionService {
     });
   }
 
-  async updateStatus(id: string, status: QuestionStatus) {
+  async updateStatus(
+    id: string,
+    status: QuestionStatus,
+    actor?: QuestionActor,
+  ) {
+    this.assertNotStudent(actor);
     const existing = await this.prisma.question.findUnique({ where: { id } });
     if (!existing) throw new NotFoundException('Question not found');
+    if (actor && !this.isAdmin(actor) && existing.createdById !== actor.id) {
+      throw new ForbiddenException('You can only modify questions you created.');
+    }
     return this.prisma.question.update({
       where: { id },
       data: { status },
@@ -506,9 +592,13 @@ export class QuestionService {
    * Permanently deletes a question (and links / responses).
    * Clears selectedChoiceId first to avoid AnswerChoice Restrict FK issues.
    */
-  async delete(id: string) {
+  async delete(id: string, actor?: QuestionActor) {
+    this.assertNotStudent(actor);
     const question = await this.prisma.question.findUnique({ where: { id } });
     if (!question) throw new NotFoundException('Question not found');
+    if (actor && !this.isAdmin(actor) && question.createdById !== actor.id) {
+      throw new ForbiddenException('You can only delete questions you created.');
+    }
 
     await this.hardDeleteQuestion(id);
     return { deleted: true, id };
@@ -557,8 +647,13 @@ export class QuestionService {
     };
   }
 
-  async exportBackup(format: 'json' | 'xlsx' = 'json') {
+  async exportBackup(
+    format: 'json' | 'xlsx' = 'json',
+    actor?: QuestionActor,
+  ) {
+    this.assertNotStudent(actor);
     const rows = await this.prisma.question.findMany({
+      where: this.ownerFilter(actor),
       orderBy: { createdAt: 'asc' },
       include: { choices: { orderBy: { id: 'asc' } } },
     });

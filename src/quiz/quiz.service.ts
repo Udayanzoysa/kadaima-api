@@ -16,8 +16,10 @@ import {
   QuestionType,
   QuizStatus,
   Prisma,
+  Role,
   TeacherQuizVisibility,
 } from '@prisma/client';
+import { isPlatformOwner } from '../common/platform-owner';
 import { publicQuestionConfig } from '../question/question-config';
 import {
   isSpecialPricedQuiz,
@@ -215,20 +217,38 @@ const MAX_TAB_VIOLATIONS = 3;
 export class QuizService {
   constructor(private prisma: PrismaService) {}
 
-  async getCourses() {
+  async getCourses(actor?: { id: string; email?: string | null; role?: Role | string | null }) {
+    const isAdmin = Boolean(actor && isPlatformOwner(actor));
     return this.prisma.course.findMany({
+      where: !actor || isAdmin ? undefined : { createdById: actor.id },
       orderBy: { createdAt: 'desc' },
-      include: { _count: { select: { quizzes: true, modules: true } } },
+      include: {
+        _count: {
+          select: {
+            quizzes: true,
+            modules: !actor || isAdmin ? true : { where: { createdById: actor.id } },
+          },
+        },
+      },
     });
   }
 
-  async createCourse(title: string | { en: string; si: string; ta: string }) {
+  async createCourse(
+    title: string | { en: string; si: string; ta: string },
+    actor?: { id: string; team?: string | null },
+  ) {
+    if (actor?.team === 'Student') {
+      throw new ForbiddenException('Students cannot create courses.');
+    }
     const localized =
       typeof title === 'string'
         ? { en: title, si: title, ta: title }
         : title;
     return this.prisma.course.create({
-      data: { title: toJson(localized) },
+      data: {
+        title: toJson(localized),
+        createdById: actor?.id ?? null,
+      },
     });
   }
 

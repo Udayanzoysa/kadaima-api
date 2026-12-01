@@ -26,6 +26,7 @@ import {
 } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
+import { isPlatformOwner } from '../common/platform-owner';
 import { findIdsByLocalizedTitle } from '../common/localized-json-search';
 import {
   CreateClassBatchDto,
@@ -298,7 +299,7 @@ export class ClassesService {
   ) {}
 
   private isSuperAdmin(actor: RequestActor): boolean {
-    return actor.role === Role.SUPER_ADMIN;
+    return isPlatformOwner(actor);
   }
 
   private async assertTeacherOrAdmin(actor: RequestActor): Promise<void> {
@@ -336,13 +337,23 @@ export class ClassesService {
     }
   }
 
-  private async ensureCourseExists(courseId: string) {
+  private async ensureCourseExists(courseId: string, actor?: RequestActor) {
     const course = await this.prisma.course.findUnique({
       where: { id: courseId },
-      select: { id: true, title: true, status: true },
+      select: { id: true, title: true, status: true, createdById: true },
     });
     if (!course) {
       throw new NotFoundException('Referenced course was not found.');
+    }
+    if (
+      actor &&
+      !this.isSuperAdmin(actor) &&
+      course.createdById !== undefined &&
+      course.createdById !== actor.id
+    ) {
+      throw new ForbiddenException(
+        'You can only create classes under courses you created.',
+      );
     }
     return course;
   }
@@ -450,7 +461,7 @@ export class ClassesService {
     await this.assertTeacherOrAdmin(actor);
     this.validateLocalizedTitle(dto.title);
     this.validateDateBounds(dto.startDate, dto.endDate);
-    await this.ensureCourseExists(dto.courseId);
+    await this.ensureCourseExists(dto.courseId, actor);
 
     const primaryTeacherId =
       this.isSuperAdmin(actor) && dto.primaryTeacherId
@@ -650,7 +661,7 @@ export class ClassesService {
     this.validateDateBounds(nextStart, nextEnd);
 
     if (dto.courseId) {
-      await this.ensureCourseExists(dto.courseId);
+      await this.ensureCourseExists(dto.courseId, actor);
     }
 
     const updated = await this.prisma.$transaction(async (tx) => {
