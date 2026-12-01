@@ -22,6 +22,11 @@ import {
 import { isPlatformOwner } from '../common/platform-owner';
 import { publicQuestionConfig } from '../question/question-config';
 import {
+  formatPublicQuizAuthor,
+  publicQuizAuthorSelect,
+  publicTeacherProfileWhere,
+} from '../teachers/public-teacher-visibility';
+import {
   isSpecialPricedQuiz,
   mergeBilling,
   type PaymentMode,
@@ -639,7 +644,7 @@ export class QuizService {
 
     if (slug) {
       const profile = await this.prisma.teacherProfile.findFirst({
-        where: { slug, isPublic: true },
+        where: { slug, ...publicTeacherProfileWhere },
         select: {
           quizVisibility: true,
           selectedQuizzes: { select: { quizId: true } },
@@ -666,7 +671,7 @@ export class QuizService {
         ...(slug
           ? {
               createdBy: {
-                teacherProfile: { slug, isPublic: true },
+                teacherProfile: { slug, ...publicTeacherProfileWhere },
               },
             }
           : {}),
@@ -698,13 +703,7 @@ export class QuizService {
           },
         },
         module: { select: { id: true, title: true } },
-        createdBy: {
-          select: {
-            id: true,
-            name: true,
-            teacherProfile: { select: { slug: true, displayName: true } },
-          },
-        },
+        createdBy: { select: publicQuizAuthorSelect },
         _count: { select: { quizQuestions: true, attempts: true } },
       },
     });
@@ -744,6 +743,7 @@ export class QuizService {
       const priceLkr = quiz.priceLkr != null ? Number(quiz.priceLkr) : null;
       return {
         ...quiz,
+        createdBy: formatPublicQuizAuthor(quiz.createdBy),
         priceLkr,
         unlocked: quiz.requiresUnlock
           ? this.resolveUnlocked({

@@ -5,11 +5,13 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import {
+  ClassBatchStatus,
   CourseStatus,
   Prisma,
   QuizStatus,
   TeacherInquiryStatus,
   TeacherQuizVisibility,
+  TeacherReviewStatus,
 } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { QuizService } from '../quiz/quiz.service';
@@ -27,6 +29,7 @@ import {
   UpsertTeacherPosterDto,
 } from './dto/teacher-profile.dto';
 import { assertValidSlug, slugFromName } from './slug.util';
+import { isDemoTeacherEmail, publicTeacherProfileWhere } from './public-teacher-visibility';
 
 const DEFAULT_PAGE_LAYOUT: TeacherPageLayoutDto = {
   sections: TEACHER_PAGE_SECTION_IDS.map((id) => ({ id, visible: true })),
@@ -98,13 +101,14 @@ export class TeachersService {
 
   async getMyProfile(userId: string) {
     await this.ensureProfileForUser(userId);
-    const profile = await this.prisma.teacherProfile.findUniqueOrThrow({
+    const { user, ...profile } = await this.prisma.teacherProfile.findUniqueOrThrow({
       where: { userId },
       include: {
         banners: { orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }] },
         classes: { orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }] },
         posters: { orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }] },
         selectedQuizzes: { select: { quizId: true } },
+        user: { select: { email: true } },
       },
     });
 
@@ -155,6 +159,7 @@ export class TeachersService {
 
     return {
       ...profile,
+      isPublic: profile.isPublic && !isDemoTeacherEmail(user.email),
       selectedQuizIds: profile.selectedQuizzes.map((r) => r.quizId),
       myQuizzes,
       myCourses,
@@ -164,6 +169,21 @@ export class TeachersService {
 
   async updateMyProfile(userId: string, dto: UpdateTeacherProfileDto) {
     const profile = await this.ensureProfileForUser(userId);
+
+    if (dto.isPublic === true) {
+      if (profile.reviewStatus !== TeacherReviewStatus.Active) {
+        throw new BadRequestException(
+          'You can publish your landing page once an administrator verifies your teacher account.',
+        );
+      }
+      const user = await this.prisma.user.findUniqueOrThrow({
+        where: { id: userId },
+        select: { email: true },
+      });
+      if (isDemoTeacherEmail(user.email)) {
+        throw new BadRequestException('Demo teacher accounts cannot publish a public landing page.');
+      }
+    }
 
     let slug = profile.slug;
     if (dto.slug !== undefined) {
@@ -227,12 +247,6 @@ export class TeachersService {
           : (this.normalizePageLayout(dto.pageLayout) as unknown as Prisma.InputJsonValue);
     }
 
-    if (dto.isPublic === true && profile.reviewStatus !== 'Active') {
-      throw new BadRequestException(
-        'Your teacher profile is pending admin review. You can publish after it is activated.',
-      );
-    }
-
     await this.prisma.teacherProfile.update({
       where: { id: profile.id },
       data: {
@@ -266,13 +280,43 @@ export class TeachersService {
     return this.getMyProfile(userId);
   }
 
+  async listPublicTeachers() {
+    const profiles = await this.prisma.teacherProfile.findMany({
+      where: publicTeacherProfileWhere,
+      orderBy: [{ displayName: 'asc' }, { slug: 'asc' }],
+      select: {
+        id: true,
+        slug: true,
+        displayName: true,
+        title: true,
+        sideBannerUrl: true,
+        isPublic: true,
+        reviewStatus: true,
+        user: {
+          select: {
+            classBatchesOwned: {
+              where: { status: ClassBatchStatus.Published, subject: { not: null } },
+              orderBy: { createdAt: 'desc' },
+              take: 1,
+              select: { subject: true },
+            },
+          },
+        },
+      },
+    });
+
+    return profiles.map(({ user, ...profile }) => ({
+      ...profile,
+      subject: user.classBatchesOwned[0]?.subject?.trim() || null,
+    }));
+  }
+
   async getPublicBySlug(slug: string) {
     const normalized = slug.trim().toLowerCase();
     const profile = await this.prisma.teacherProfile.findFirst({
       where: {
         slug: normalized,
-        isPublic: true,
-        reviewStatus: 'Active',
+        ...publicTeacherProfileWhere,
       },
       include: {
         banners: {
@@ -776,7 +820,7 @@ export class TeachersService {
   async createPublicInquiry(slug: string, dto: CreateTeacherInquiryDto) {
     const normalized = slug.trim().toLowerCase();
     const profile = await this.prisma.teacherProfile.findFirst({
-      where: { slug: normalized, isPublic: true, reviewStatus: 'Active' },
+      where: { slug: normalized, ...publicTeacherProfileWhere },
       select: { id: true },
     });
     if (!profile) throw new NotFoundException('Teacher page not found');
@@ -820,7 +864,7 @@ export class TeachersService {
   ) {
     const normalized = slug.trim().toLowerCase();
     const profile = await this.prisma.teacherProfile.findFirst({
-      where: { slug: normalized, isPublic: true, reviewStatus: 'Active' },
+      where: { slug: normalized, ...publicTeacherProfileWhere },
       include: {
         user: { select: { id: true, email: true } },
       },

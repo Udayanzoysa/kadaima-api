@@ -25,8 +25,10 @@ import * as bcrypt from 'bcrypt';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import { DEMO_TEACHER_EMAILS } from '../src/teachers/public-teacher-visibility';
 
 const prisma = new PrismaClient();
+const [mathDemoEmail, scienceDemoEmail, englishDemoEmail] = DEMO_TEACHER_EMAILS;
 
 function hashToken(code: string): string {
   return crypto.createHash('sha256').update(code.trim().toUpperCase()).digest('hex');
@@ -51,11 +53,11 @@ async function main() {
   const studentPasswordHash = await bcrypt.hash('student@123', salt);
 
   // 2. Ensure Teacher User & Profile
-  let teacher = await prisma.user.findUnique({ where: { email: 'teacher@gmail.com' } });
+  let teacher = await prisma.user.findUnique({ where: { email: mathDemoEmail } });
   if (!teacher) {
     teacher = await prisma.user.create({
       data: {
-        email: 'teacher@gmail.com',
+        email: mathDemoEmail,
         passwordHash: commonPasswordHash,
         role: Role.USER,
         name: 'Nimal Silva',
@@ -68,34 +70,29 @@ async function main() {
     });
   }
 
-  let teacherProfile = await prisma.teacherProfile.findUnique({
+  const teacherProfile = await prisma.teacherProfile.findUnique({
     where: { userId: teacher.id },
   });
   if (!teacherProfile) {
-    teacherProfile = await prisma.teacherProfile.create({
+    await prisma.teacherProfile.create({
       data: {
         userId: teacher.id,
         slug: 'nimal-silva',
         displayName: 'Mr. Nimal Silva',
         title: 'B.Sc. (Hons) in Mathematics',
         description: 'Senior National Mathematics Educator with 15+ years experience.',
-        isPublic: true,
+        isPublic: false,
         reviewStatus: 'Active',
       },
-    });
-  } else {
-    await prisma.teacherProfile.update({
-      where: { id: teacherProfile.id },
-      data: { isPublic: true, reviewStatus: 'Active', displayName: 'Mr. Nimal Silva', title: 'B.Sc. (Hons) in Mathematics' },
     });
   }
 
   // Teacher 2: Kavindi Perera (Science)
-  let teacher2 = await prisma.user.findUnique({ where: { email: 'kavindi@gmail.com' } });
+  let teacher2 = await prisma.user.findUnique({ where: { email: scienceDemoEmail } });
   if (!teacher2) {
     teacher2 = await prisma.user.create({
       data: {
-        email: 'kavindi@gmail.com',
+        email: scienceDemoEmail,
         passwordHash: commonPasswordHash,
         role: Role.USER,
         name: 'Ms. Kavindi Perera',
@@ -107,7 +104,7 @@ async function main() {
       },
     });
   }
-  let teacherProfile2 = await prisma.teacherProfile.findUnique({ where: { userId: teacher2.id } });
+  const teacherProfile2 = await prisma.teacherProfile.findUnique({ where: { userId: teacher2.id } });
   if (!teacherProfile2) {
     await prisma.teacherProfile.create({
       data: {
@@ -116,23 +113,18 @@ async function main() {
         displayName: 'Ms. Kavindi Perera',
         title: 'B.Sc. in Science Education',
         description: 'Senior Science Teacher specializing in O/L Science syllabus.',
-        isPublic: true,
+        isPublic: false,
         reviewStatus: 'Active',
       },
-    });
-  } else {
-    await prisma.teacherProfile.update({
-      where: { id: teacherProfile2.id },
-      data: { isPublic: true, reviewStatus: 'Active', displayName: 'Ms. Kavindi Perera', title: 'B.Sc. in Science Education' },
     });
   }
 
   // Teacher 3: Ruwan Fernando (English)
-  let teacher3 = await prisma.user.findUnique({ where: { email: 'ruwan@gmail.com' } });
+  let teacher3 = await prisma.user.findUnique({ where: { email: englishDemoEmail } });
   if (!teacher3) {
     teacher3 = await prisma.user.create({
       data: {
-        email: 'ruwan@gmail.com',
+        email: englishDemoEmail,
         passwordHash: commonPasswordHash,
         role: Role.USER,
         name: 'Mr. Ruwan Fernando',
@@ -144,7 +136,7 @@ async function main() {
       },
     });
   }
-  let teacherProfile3 = await prisma.teacherProfile.findUnique({ where: { userId: teacher3.id } });
+  const teacherProfile3 = await prisma.teacherProfile.findUnique({ where: { userId: teacher3.id } });
   if (!teacherProfile3) {
     await prisma.teacherProfile.create({
       data: {
@@ -153,14 +145,9 @@ async function main() {
         displayName: 'Mr. Ruwan Fernando',
         title: 'M.A. in English',
         description: 'English Language and Literature Specialist with national exam preparation programs.',
-        isPublic: true,
+        isPublic: false,
         reviewStatus: 'Active',
       },
-    });
-  } else {
-    await prisma.teacherProfile.update({
-      where: { id: teacherProfile3.id },
-      data: { isPublic: true, reviewStatus: 'Active', displayName: 'Mr. Ruwan Fernando', title: 'M.A. in English' },
     });
   }
 

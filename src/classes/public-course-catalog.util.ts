@@ -9,6 +9,11 @@ import {
   Role,
 } from '@prisma/client';
 import { courseKindFromEnTitle } from '../settings/homepage-config.types';
+import {
+  getPublishedTeacherProfile,
+  publicTeacherOwnerVisibilitySelect,
+  publicTeacherProfileVisibilitySelect,
+} from '../teachers/public-teacher-visibility';
 
 const FULL_WEEKDAYS = [
   'Sunday',
@@ -71,12 +76,13 @@ export async function queryPublishedTeacherCourses(prisma: PrismaClient) {
         select: {
           id: true,
           name: true,
+          ...publicTeacherOwnerVisibilitySelect,
           teacherProfile: {
             select: {
               slug: true,
               displayName: true,
               sideBannerUrl: true,
-              isPublic: true,
+              ...publicTeacherProfileVisibilitySelect,
             },
           },
         },
@@ -114,12 +120,13 @@ export async function queryPublishedTeacherCourses(prisma: PrismaClient) {
             select: {
               id: true,
               name: true,
+              ...publicTeacherOwnerVisibilitySelect,
               teacherProfile: {
                 select: {
                   slug: true,
                   displayName: true,
                   sideBannerUrl: true,
-                  isPublic: true,
+                  ...publicTeacherProfileVisibilitySelect,
                 },
               },
             },
@@ -160,9 +167,9 @@ export async function queryPublishedTeacherCourses(prisma: PrismaClient) {
       0,
     );
 
-    const creatorProfile = c.createdBy?.teacherProfile;
+    const creatorProfile = getPublishedTeacherProfile(c.createdBy);
     const creatorName = creatorProfile?.displayName || c.createdBy?.name || null;
-    const creatorSlug = creatorProfile?.isPublic ? creatorProfile.slug : null;
+    const creatorSlug = creatorProfile?.slug ?? null;
     const creatorAvatarUrl = creatorProfile?.sideBannerUrl ?? null;
 
     const classBatches = c.classBatches.map((b) => {
@@ -178,10 +185,10 @@ export async function queryPublishedTeacherCourses(prisma: PrismaClient) {
         )
         .join(', ');
       const learningType = deriveLearningType(b.schedules);
-      const tProfile = b.primaryTeacher?.teacherProfile;
+      const tProfile = getPublishedTeacherProfile(b.primaryTeacher);
       const tName = tProfile?.displayName || b.primaryTeacher?.name || creatorName;
-      const tSlug = tProfile?.isPublic ? tProfile.slug : creatorSlug;
-      const tAvatar = tProfile?.sideBannerUrl ?? creatorAvatarUrl;
+      const tSlug = tProfile?.slug ?? null;
+      const tAvatar = tProfile?.sideBannerUrl ?? null;
 
       return {
         id: b.id,
@@ -255,8 +262,8 @@ export function formatPublicCourseCardItem(
     lessonsCount: course.lessonsCount,
     publishedQuizCount: course.publishedQuizCount,
     teacherName: targetClass?.teacherName ?? course.teacherName,
-    teacherSlug: targetClass?.teacherSlug ?? course.teacherSlug,
-    teacherAvatarUrl: targetClass?.teacherAvatarUrl ?? course.teacherAvatarUrl,
+    teacherSlug: targetClass ? targetClass.teacherSlug : course.teacherSlug,
+    teacherAvatarUrl: targetClass ? targetClass.teacherAvatarUrl : course.teacherAvatarUrl,
     learningType: targetClass?.learningType ?? ('RECORDED' as PublicLearningType),
     languages: targetClass?.languages ?? ['en'],
     enrollmentDate:

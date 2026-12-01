@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, Query } from '@nestjs/common';
+import { Body, Controller, Get, Header, Param, Post, Query } from '@nestjs/common';
 import { ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
 import {
   CreateTeacherEnrollmentRequestDto,
@@ -11,13 +11,22 @@ import { TeachersService } from './teachers.service';
 export class PublicTeachersController {
   constructor(private readonly teachersService: TeachersService) {}
 
+  @Get()
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: 'List verified teachers with published landing pages' })
+  list() {
+    return this.teachersService.listPublicTeachers();
+  }
+
   @Get(':slug')
+  @Header('Cache-Control', 'no-store')
   @ApiOperation({ summary: 'Get a published teacher landing page by slug' })
   getBySlug(@Param('slug') slug: string) {
     return this.teachersService.getPublicBySlug(slug);
   }
 
   @Get(':slug/quizzes')
+  @Header('Cache-Control', 'no-store')
   @ApiOperation({ summary: 'List published quizzes for a teacher slug only' })
   @ApiQuery({ name: 'guestSessionId', required: false })
   @ApiQuery({ name: 'userId', required: false })

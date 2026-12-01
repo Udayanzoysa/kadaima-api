@@ -20,6 +20,11 @@ import { AuthRequestMeta, AuthService, publicEnrollmentSetupAccount } from '../a
 import { validateAndCleanSriLankanNumber } from '../common/phone-validator';
 import { MailService } from '../notification/mail/mail.service';
 import { PrismaService } from '../prisma/prisma.service';
+import {
+  getPublishedTeacherProfile,
+  publicTeacherOwnerVisibilitySelect,
+  publicTeacherProfileVisibilitySelect,
+} from '../teachers/public-teacher-visibility';
 import { hashInviteCode } from './classes.service';
 import {
   formatPublicCourseCardItem,
@@ -136,13 +141,14 @@ export class PublicClassesService {
             name: true,
             firstName: true,
             lastName: true,
+            ...publicTeacherOwnerVisibilitySelect,
             teacherProfile: {
               select: {
                 slug: true,
                 displayName: true,
                 title: true,
                 sideBannerUrl: true,
-                isPublic: true,
+                ...publicTeacherProfileVisibilitySelect,
               },
             },
           },
@@ -180,8 +186,9 @@ export class PublicClassesService {
       throw new NotFoundException('Class not found or not published.');
     }
 
+    const teacherProfile = getPublishedTeacherProfile(batch.primaryTeacher);
     const teacherDisplayName =
-      batch.primaryTeacher.teacherProfile?.displayName ||
+      teacherProfile?.displayName ||
       batch.primaryTeacher.name ||
       [batch.primaryTeacher.firstName, batch.primaryTeacher.lastName]
         .filter(Boolean)
@@ -202,11 +209,9 @@ export class PublicClassesService {
       teacher: {
         id: batch.primaryTeacher.id,
         name: teacherDisplayName,
-        title: batch.primaryTeacher.teacherProfile?.title ?? null,
-        avatarUrl: batch.primaryTeacher.teacherProfile?.sideBannerUrl ?? null,
-        slug: batch.primaryTeacher.teacherProfile?.isPublic
-          ? batch.primaryTeacher.teacherProfile.slug
-          : null,
+        title: teacherProfile?.title ?? null,
+        avatarUrl: teacherProfile?.sideBannerUrl ?? null,
+        slug: teacherProfile?.slug ?? null,
       },
       schedules: batch.schedules.map((s) => ({
         id: s.id,
@@ -240,8 +245,9 @@ export class PublicClassesService {
   async getInvitationPreview(code: string) {
     const invitation = await this.loadValidInvitation(code);
     const batch = invitation.classBatch;
+    const teacherProfile = getPublishedTeacherProfile(batch.primaryTeacher);
     const teacherName =
-      batch.primaryTeacher.teacherProfile?.displayName ||
+      teacherProfile?.displayName ||
       batch.primaryTeacher.name ||
       [batch.primaryTeacher.firstName, batch.primaryTeacher.lastName]
         .filter(Boolean)
@@ -260,9 +266,7 @@ export class PublicClassesService {
       subject: batch.subject,
       courseTitle: batch.course?.title ?? null,
       teacherName,
-      teacherSlug: batch.primaryTeacher.teacherProfile?.isPublic
-        ? batch.primaryTeacher.teacherProfile.slug
-        : null,
+      teacherSlug: teacherProfile?.slug ?? null,
     };
   }
 
@@ -815,12 +819,12 @@ export class PublicClassesService {
             primaryTeacher: {
               select: {
                 id: true,
-                email: true,
+                ...publicTeacherOwnerVisibilitySelect,
                 name: true,
                 firstName: true,
                 lastName: true,
                 teacherProfile: {
-                  select: { slug: true, displayName: true, isPublic: true },
+                  select: { slug: true, displayName: true, ...publicTeacherProfileVisibilitySelect },
                 },
               },
             },

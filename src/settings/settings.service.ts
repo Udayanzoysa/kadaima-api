@@ -9,6 +9,7 @@ import {
   Role,
 } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { formatPublicQuizAuthor, publicQuizAuthorSelect } from '../teachers/public-teacher-visibility';
 import {
   UpdateNotificationSettingsDto,
   UpdateSmsSettingsDto,
@@ -512,13 +513,7 @@ export class SettingsService {
           },
         },
         module: { select: { id: true, title: true } },
-        createdBy: {
-          select: {
-            id: true,
-            name: true,
-            teacherProfile: { select: { slug: true, displayName: true } },
-          },
-        },
+        createdBy: { select: publicQuizAuthorSelect },
         _count: { select: { quizQuestions: true, attempts: true } },
       },
     });
@@ -545,6 +540,7 @@ export class SettingsService {
       const priceLkr = quiz.priceLkr != null ? Number(quiz.priceLkr) : null;
       return {
         ...quiz,
+        createdBy: formatPublicQuizAuthor(quiz.createdBy),
         priceLkr,
         unlocked: quiz.requiresUnlock ? unlockedIds.has(quiz.id) : true,
         _count: {
