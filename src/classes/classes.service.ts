@@ -183,6 +183,13 @@ type TimetableSession = Prisma.ClassSessionGetPayload<{
   };
 }>;
 
+const activeClassFeePlan = {
+  where: { isActive: true },
+  orderBy: { version: 'desc' },
+  select: { amountMinor: true, currency: true, frequency: true },
+  take: 1,
+} satisfies Prisma.ClassBatch$feePlansArgs;
+
 const DEFAULT_TIMEZONE = 'Asia/Colombo';
 
 function toJson(value: { en: string; si: string; ta: string }): Prisma.InputJsonValue {
@@ -691,22 +698,19 @@ export class ClassesService {
   async getClassById(classId: string, actor: RequestActor) {
     const batch = await this.prisma.classBatch.findUnique({
       where: { id: classId },
-      include: this.defaultBatchInclude(),
+      include: { ...this.defaultBatchInclude(), feePlans: activeClassFeePlan },
     });
     if (!batch) {
       throw new NotFoundException('Class batch not found.');
     }
 
-    if (this.isSuperAdmin(actor)) {
-      return this.formatBatchResponse(batch);
-    }
-
-    const isAssignedTeacher =
+    const feePlan = batch.feePlans?.[0] ?? null;
+    if (
+      this.isSuperAdmin(actor) ||
       batch.primaryTeacherId === actor.id ||
-      batch.teachers.some((t) => t.teacherId === actor.id);
-
-    if (isAssignedTeacher) {
-      return this.formatBatchResponse(batch);
+      batch.teachers.some((t) => t.teacherId === actor.id)
+    ) {
+      return { ...this.formatBatchResponse(batch), feePlan };
     }
 
     // Student check: must have an ACTIVE enrollment in this batch
@@ -735,6 +739,7 @@ export class ClassesService {
     const sessions = await this.getTimetableSessions([classId], now, to, actor.id);
     return {
       ...this.formatBatchResponse(batch),
+      feePlan,
       schedules: batch.schedules.map(protectStudentSchedule),
       myEnrollment: enrollment,
       upcomingSessions: this.expandOccurrencesForBatch(
@@ -2238,7 +2243,7 @@ export class ClassesService {
       orderBy: { joinedAt: 'desc' },
       include: {
         classBatch: {
-          include: this.defaultBatchInclude(),
+          include: { ...this.defaultBatchInclude(), feePlans: activeClassFeePlan },
         },
       },
     });
@@ -2263,6 +2268,7 @@ export class ClassesService {
         : [];
       return {
         ...formatted,
+        feePlan: enrollment.classBatch.feePlans?.[0] ?? null,
         schedules: isActive ? enrollment.classBatch.schedules.map(protectStudentSchedule) : [],
         enrollment: {
           id: enrollment.id,
@@ -3443,7 +3449,7 @@ export class ClassesService {
         }
         return String(b.periodYyyyMm).localeCompare(String(a.periodYyyyMm));
       })
-      .map((inv: any) => {
+      .map((inv) => {
         const pendingMinor = (inv.manualSubmissions ?? []).reduce(
           (s: number, m: any) => s + (m.amountMinor ?? 0),
           0,
@@ -3453,12 +3459,22 @@ export class ClassesService {
             al.payment?.status === TuitionPaymentStatus.SUCCEEDED ||
             al.payment?.status === TuitionPaymentStatus.PARTIALLY_REFUNDED,
         );
+        const snapshot = inv.planSnapshotJson;
+        const storedFrequency =
+          snapshot && typeof snapshot === 'object' && !Array.isArray(snapshot)
+            ? snapshot.frequency
+            : null;
         return {
           id: inv.id,
           classId: inv.classId,
           classTitle: inv.classBatch?.title ?? { en: 'Class' },
           invoiceNumber: inv.invoiceNumber,
           periodYyyyMm: inv.periodYyyyMm,
+          feeFrequency:
+            storedFrequency === ClassFeeFrequency.ONE_TIME ||
+            storedFrequency === ClassFeeFrequency.MONTHLY
+              ? storedFrequency
+              : null,
           status: inv.status,
           currency: inv.currency,
           subtotalMinor: inv.subtotalMinor,
