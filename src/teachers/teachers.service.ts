@@ -416,6 +416,7 @@ export class TeachersService {
           status: 'Published' as any,
         },
         startsAtUtc: { gte: new Date() },
+        deletedAt: null,
         status: { not: 'CANCELLED' as any },
       },
       select: {

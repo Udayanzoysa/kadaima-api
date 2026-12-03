@@ -170,6 +170,7 @@ const timetableSessionSelect = {
   meetingUrl: true,
   location: true,
   status: true,
+  deletedAt: true,
   localDate: true,
   startsAtUtc: true,
   endsAtUtc: true,
@@ -178,10 +179,10 @@ const timetableSessionSelect = {
 } satisfies Prisma.ClassSessionSelect;
 
 type TimetableSession = Prisma.ClassSessionGetPayload<{
-  select: typeof timetableSessionSelect & {
-    attendanceRecords: { select: { status: true; markedSource: true } };
-  };
-}>;
+  select: typeof timetableSessionSelect;
+}> & {
+  attendanceRecords?: { status: AttendanceStatus; markedSource: AttendanceMarkedSource }[];
+};
 
 const activeClassFeePlan = {
   where: { isActive: true },
@@ -736,7 +737,9 @@ export class ClassesService {
 
     const now = new Date();
     const to = new Date(now.getTime() + 14 * 24 * 60 * 60 * 1000);
-    const sessions = await this.getTimetableSessions([classId], now, to, actor.id);
+    const sessions = await this.getTimetableSessions([classId], now, to, {
+      studentId: actor.id,
+    });
     return {
       ...this.formatBatchResponse(batch),
       feePlan,
@@ -2253,7 +2256,9 @@ export class ClassesService {
     const activeClasses = enrollments
       .filter((enrollment) => enrollment.status === ClassEnrollmentStatus.ACTIVE)
       .map((enrollment) => enrollment.classBatch.id);
-    const sessions = await this.getTimetableSessions(activeClasses, now, twoWeeksLater, actor.id);
+    const sessions = await this.getTimetableSessions(activeClasses, now, twoWeeksLater, {
+      studentId: actor.id,
+    });
 
     return enrollments.map((enrollment) => {
       const formatted = this.formatBatchResponse(enrollment.classBatch);
@@ -2333,7 +2338,7 @@ export class ClassesService {
       enrollments.map((enrollment) => enrollment.classBatch.id),
       fromDate,
       clampedTo,
-      actor.id,
+      { studentId: actor.id },
     );
     const occurrences: TimetableOccurrence[] = [];
     for (const enrollment of enrollments) {
@@ -2362,7 +2367,7 @@ export class ClassesService {
     classIds: string[],
     fromUtc: Date,
     toUtc: Date,
-    studentId: string,
+    options: { studentId: string } | { deletedOnly: true },
   ): Promise<Map<string, TimetableSession[]>> {
     const byClass = new Map<string, TimetableSession[]>();
     if (!classIds.length) return byClass;
@@ -2375,18 +2380,23 @@ export class ClassesService {
     const rows = await this.prisma.classSession.findMany({
       where: {
         classId: { in: classIds },
+        ...('deletedOnly' in options ? { deletedAt: { not: null } } : {}),
         OR: [
           { startsAtUtc: { lte: toUtc }, endsAtUtc: { gte: fromUtc } },
           { scheduleLocalDate: sourceDateWindow },
           { scheduleId: { not: null }, scheduleLocalDate: null, localDate: sourceDateWindow },
+          { deletedAt: { not: null }, scheduleId: null, localDate: sourceDateWindow },
         ],
       },
       select: {
         ...timetableSessionSelect,
-        attendanceRecords: {
-          where: { studentId },
-          select: { status: true, markedSource: true },
-        },
+        attendanceRecords:
+          'studentId' in options
+            ? {
+                where: { studentId: options.studentId },
+                select: { status: true, markedSource: true },
+              }
+            : undefined,
       },
     });
     for (const row of rows) {
@@ -2419,11 +2429,13 @@ export class ClassesService {
     const seenKeys = new Set<string>();
 
     for (const session of sessions) {
+      // Reserve the recurring occurrence even when its saved session is deleted.
       existingStarts.add(session.startsAtUtc.getTime());
       if (session.scheduleId) {
         seenKeys.add(session.scheduleId + ':' + (session.scheduleLocalDate ?? session.localDate));
       }
       if (
+        session.deletedAt ||
         session.status === ClassSessionStatus.CANCELLED ||
         session.startsAtUtc > toUtc ||
         session.endsAtUtc < fromUtc
@@ -2669,18 +2681,6 @@ export class ClassesService {
     const todayStartUtc = new Date(now.getTime() - 24 * 60 * 60 * 1000);
     const todayEndUtc = new Date(now.getTime() + 24 * 60 * 60 * 1000);
 
-    // Expand recurring occurrences for today across published batches
-    const todayScheduledOccurrences: TimetableOccurrence[] = [];
-    for (const batch of batches) {
-      if (batch.status !== ClassBatchStatus.Published) continue;
-      const occs = this.expandOccurrencesForBatch(
-        batch as any,
-        todayStartUtc,
-        todayEndUtc,
-      ).filter((o) => o.localDate === todayYmd);
-      todayScheduledOccurrences.push(...occs);
-    }
-
     const [
       enrolledStudentsCount,
       pendingEnrollmentRequestsCount,
@@ -2689,9 +2689,10 @@ export class ClassesService {
       openInvoices,
       pendingManualSubs,
       pendingManualSubsCount,
+      deletedSessions,
     ] =
       classIds.length === 0
-        ? [[], 0, [], [], [], [], 0].map((v, idx) => (idx === 0 ? 0 : v)) as [
+        ? [0, 0, [], [], [], [], 0, new Map()] as [
             number,
             number,
             any[],
@@ -2699,6 +2700,7 @@ export class ClassesService {
             any[],
             any[],
             number,
+            Map<string, TimetableSession[]>,
           ]
         : await Promise.all([
             this.prisma.classEnrollment.count({
@@ -2717,6 +2719,7 @@ export class ClassesService {
               where: {
                 classId: { in: classIds },
                 localDate: { lte: todayYmd },
+                deletedAt: null,
                 status: { not: ClassSessionStatus.CANCELLED },
               },
               orderBy: [{ startsAtUtc: 'desc' }],
@@ -2812,7 +2815,23 @@ export class ClassesService {
                 status: SlipSubmissionStatus.Pending,
               },
             }),
+            this.getTimetableSessions(classIds, todayStartUtc, twoWeeksLater, {
+              deletedOnly: true,
+            }),
           ]);
+
+    // Expand recurring occurrences for today across published batches.
+    const todayScheduledOccurrences: TimetableOccurrence[] = [];
+    for (const batch of batches) {
+      if (batch.status !== ClassBatchStatus.Published) continue;
+      const occs = this.expandOccurrencesForBatch(
+        batch as any,
+        todayStartUtc,
+        todayEndUtc,
+        deletedSessions.get(batch.id),
+      ).filter((o) => o.localDate === todayYmd);
+      todayScheduledOccurrences.push(...occs);
+    }
 
     // Build today's sessions & attendance pending count
     const todaysDbSessions = sessionsUpToToday.filter(
@@ -2912,7 +2931,12 @@ export class ClassesService {
       const formatted = this.formatBatchResponse(b);
       const nextOccurrences =
         b.status === ClassBatchStatus.Published
-          ? this.expandOccurrencesForBatch(b as any, now, twoWeeksLater)
+          ? this.expandOccurrencesForBatch(
+              b as any,
+              now,
+              twoWeeksLater,
+              deletedSessions.get(b.id),
+            )
           : [];
       return {
         ...formatted,
@@ -3206,6 +3230,7 @@ export class ClassesService {
             this.prisma.classSession.findMany({
               where: {
                 classId: { in: activeClassIds },
+                deletedAt: null,
                 status: { not: ClassSessionStatus.CANCELLED },
               },
               orderBy: { startsAtUtc: 'desc' },

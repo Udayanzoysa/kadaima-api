@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   Header,
   HttpCode,
@@ -102,6 +103,27 @@ export class AttendanceController {
       dto,
       req.user,
     );
+  }
+
+  @Delete('classes/:classId/sessions/:sessionId')
+  @ApiOperation({ summary: 'Soft-delete a class session' })
+  deleteClassSession(
+    @Param('classId', ParseUUIDPipe) classId: string,
+    @Param('sessionId', ParseUUIDPipe) sessionId: string,
+    @Req() req: any,
+  ) {
+    return this.attendanceService.deleteClassSession(classId, sessionId, req.user);
+  }
+
+  @Post('classes/:classId/sessions/:sessionId/restore')
+  @HttpCode(200)
+  @ApiOperation({ summary: 'Restore a soft-deleted class session (platform admins only)' })
+  restoreClassSession(
+    @Param('classId', ParseUUIDPipe) classId: string,
+    @Param('sessionId', ParseUUIDPipe) sessionId: string,
+    @Req() req: any,
+  ) {
+    return this.attendanceService.restoreClassSession(classId, sessionId, req.user);
   }
 
   @Get('sessions/:sessionId/attendance')

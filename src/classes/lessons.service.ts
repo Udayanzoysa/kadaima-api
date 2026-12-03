@@ -1197,6 +1197,22 @@ export class LessonsService {
         ? Math.max(...submittedAttempts.map((a) => a.finalScore))
         : null;
     const latestSubmitted = submittedAttempts[0] ?? null;
+    const assignmentCreatedAt = new Date(qa.createdAt).getTime();
+    let latestAssignmentSubmission: (typeof submittedAttempts)[number] | null =
+      null;
+
+    for (const attempt of submittedAttempts) {
+      const submittedAt = attempt.submittedAt?.getTime() ?? Number.NaN;
+      const latestSubmittedAt =
+        latestAssignmentSubmission?.submittedAt?.getTime() ??
+        Number.NEGATIVE_INFINITY;
+      if (
+        submittedAt >= assignmentCreatedAt &&
+        submittedAt > latestSubmittedAt
+      ) {
+        latestAssignmentSubmission = attempt;
+      }
+    }
 
     return {
       id: qa.id,
@@ -1229,6 +1245,8 @@ export class LessonsService {
         isPassed: submittedAttempts.some((a) => a.isPassed),
         latestAttemptId: latestSubmitted?.id ?? null,
         latestResultToken: latestSubmitted?.resultToken ?? null,
+        latestSubmittedAt: latestAssignmentSubmission?.submittedAt ?? null,
+        latestSubmittedScore: latestAssignmentSubmission?.finalScore ?? null,
       },
       createdAt: qa.createdAt,
       updatedAt: qa.updatedAt,

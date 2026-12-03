@@ -1,4 +1,4 @@
-import { ConflictException, ForbiddenException } from '@nestjs/common';
+import { ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import {
   AttendanceMarkedSource,
   AttendanceStatus,
@@ -158,6 +158,22 @@ describe('Student live session join', () => {
       skipDuplicates: true,
       data: expect.objectContaining({ scheduleId, startsAtUtc, endsAtUtc }),
     });
+    expect(tx.attendanceRecord.upsert).not.toHaveBeenCalled();
+  });
+
+  it('refuses a deleted recurring session without rematerializing or marking attendance', async () => {
+    const { service, tx } = fixture({ deletedAt: startsAtUtc });
+    tx.classSchedule.findFirst.mockResolvedValueOnce({ id: scheduleId });
+    tx.$queryRaw.mockResolvedValueOnce([]);
+
+    await expect(service.joinClassSession(
+      classId,
+      { scheduleId, localDate: '2026-12-10' },
+      student,
+    )).rejects.toThrow(NotFoundException);
+
+    expect(tx.$queryRaw.mock.calls[0][0].join(' ')).toContain('"deleted_at" IS NULL');
+    expect(tx.classSession.createMany).not.toHaveBeenCalled();
     expect(tx.attendanceRecord.upsert).not.toHaveBeenCalled();
   });
 });

@@ -21,6 +21,7 @@ import {
   Role,
 } from '@prisma/client';
 import { AuditService } from '../audit/audit.service';
+import { isPlatformOwner } from '../common/platform-owner';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   ClassesService,
@@ -325,7 +326,7 @@ export class AttendanceService {
     >`
       SELECT "id", "status"::text AS "status", "is_locked" AS "isLocked"
       FROM "class_sessions"
-      WHERE "id" = ${sessionId}::uuid
+      WHERE "id" = ${sessionId}::uuid AND "deleted_at" IS NULL
       FOR NO KEY UPDATE
     `;
     if (!session) throw new NotFoundException('Class session not found.');
@@ -352,6 +353,7 @@ export class AttendanceService {
         { scheduleLocalDate: null, localDate },
       ],
     };
+    // A deleted occurrence still occupies its slot and must reach the join lock.
     const findOccurrence = () =>
       tx.classSession.findFirst({
         where: identity,
@@ -607,6 +609,7 @@ export class AttendanceService {
       gte: new Date(startCursor.getTime() - dayMs).toISOString().slice(0, 10),
       lte: new Date(endCursor.getTime() + dayMs).toISOString().slice(0, 10),
     };
+    // Include soft-deleted sessions so schedule sync leaves their slots reserved.
     const existing = await this.prisma.classSession.findMany({
       where: {
         classId,
@@ -767,6 +770,7 @@ export class AttendanceService {
         ? await this.prisma.classSession.upsert({
             where: {
               classId_startsAtUtc: { classId, startsAtUtc: timing.startsAtUtc },
+              deletedAt: null,
             },
             create: data,
             update: {
@@ -781,7 +785,7 @@ export class AttendanceService {
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
         throw new ConflictException(
-          'A session already exists for this start time or recurring occurrence. Edit the existing session instead.',
+          'A session already occupies this start time or recurring occurrence. Edit the active session or ask an administrator to restore a deleted session.',
         );
       }
       throw error;
@@ -804,6 +808,10 @@ export class AttendanceService {
     query: ListClassSessionsQueryDto,
     actor: RequestActor,
   ) {
+    if (query.deletedOnly && !isPlatformOwner(actor)) {
+      throw new ForbiddenException('Only platform administrators can view deleted sessions.');
+    }
+
     // Allow teacher read access OR active student enrollment in this class
     let isTeacherView = false;
     try {
@@ -833,7 +841,7 @@ export class AttendanceService {
       query.to,
     );
 
-    if (isTeacherView && query.autoGenerate !== false) {
+    if (isTeacherView && !query.deletedOnly && query.autoGenerate !== false) {
       await this.materializeScheduleSessionsInWindow(
         classId,
         fromDate,
@@ -851,6 +859,7 @@ export class AttendanceService {
     const sessions = await this.prisma.classSession.findMany({
       where: {
         classId,
+        deletedAt: query.deletedOnly ? { not: null } : null,
         localDate: {
           gte: fromYmd,
           lte: toYmd,
@@ -922,13 +931,14 @@ export class AttendanceService {
         title: session.title as Record<string, string> | null,
         ...delivery,
         meetingUrl: isTeacherView ? delivery.meetingUrl : null,
-        canJoinOnline: session.status !== ClassSessionStatus.CANCELLED && Boolean(delivery.meetingUrl),
+        canJoinOnline: !session.deletedAt && session.status !== ClassSessionStatus.CANCELLED && Boolean(delivery.meetingUrl),
         joinOpensAtUtc: getJoinOpensAt(session.startsAtUtc, session.joinEarlyMinutes).toISOString(),
         autoAttendance: session.autoAttendance && delivery.mode !== ClassLocationType.PHYSICAL,
         joinEarlyMinutes: session.joinEarlyMinutes,
         lateAfterMinutes: session.lateAfterMinutes,
         cancellationReason: session.cancellationReason,
         isLocked: session.isLocked,
+        deletedAt: session.deletedAt?.toISOString() ?? null,
         createdAt: session.createdAt.toISOString(),
         updatedAt: session.updatedAt.toISOString(),
         counts: metrics,
@@ -953,12 +963,12 @@ export class AttendanceService {
     await this.classesService.requireWriteAccess(classId, actor);
 
     const session = await this.prisma.classSession.findUnique({
-      where: { id: sessionId },
+      where: { id: sessionId, classId, deletedAt: null },
       include: {
         schedule: { select: { locationType: true, locationValue: true } },
       },
     });
-    if (!session || session.classId !== classId) {
+    if (!session) {
       throw new NotFoundException('Class session not found in this batch.');
     }
 
@@ -984,7 +994,7 @@ export class AttendanceService {
     let updated;
     try {
       updated = await this.prisma.classSession.update({
-        where: { id: sessionId },
+        where: { id: sessionId, classId, deletedAt: null },
         data: {
           ...(dto.status ? { status: dto.status } : {}),
           ...(dto.title !== undefined ? { title: toJsonOrNull(dto.title) } : {}),
@@ -1004,6 +1014,9 @@ export class AttendanceService {
         },
       });
     } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
+        throw new NotFoundException('Class session not found in this batch.');
+      }
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
         throw new ConflictException('A session already exists for this start time or recurring occurrence.');
       }
@@ -1021,9 +1034,62 @@ export class AttendanceService {
     return { ...updated, ...getSessionDelivery(updated, session.schedule) };
   }
 
+  deleteClassSession(classId: string, sessionId: string, actor: RequestActor) {
+    return this.setClassSessionDeletedAt(classId, sessionId, new Date(), actor);
+  }
+
+  async restoreClassSession(classId: string, sessionId: string, actor: RequestActor) {
+    if (!isPlatformOwner(actor)) {
+      throw new ForbiddenException('Only platform administrators can restore deleted sessions.');
+    }
+    return this.setClassSessionDeletedAt(classId, sessionId, null, actor);
+  }
+
+  private async setClassSessionDeletedAt(
+    classId: string,
+    sessionId: string,
+    deletedAt: Date | null,
+    actor: RequestActor,
+  ) {
+    await this.classesService.requireWriteAccess(classId, actor);
+    const requiresUnlockedSession = deletedAt !== null && !isPlatformOwner(actor);
+
+    const { session, changed } = await this.prisma.$transaction(async (tx) => {
+      const result = await tx.classSession.updateMany({
+        where: {
+          id: sessionId,
+          classId,
+          deletedAt: deletedAt ? null : { not: null },
+          ...(requiresUnlockedSession ? { isLocked: false } : {}),
+        },
+        data: { deletedAt },
+      });
+      const session = await tx.classSession.findFirst({
+        where: { id: sessionId, classId },
+        select: { id: true, deletedAt: true, isLocked: true },
+      });
+      if (!session) throw new NotFoundException('Class session not found in this batch.');
+      if (!result.count && requiresUnlockedSession && session.isLocked) {
+        throw new ForbiddenException('Only platform administrators can delete a locked session.');
+      }
+      return { session, changed: result.count > 0 };
+    });
+
+    if (changed) {
+      void this.auditService.log({
+        action: deletedAt ? AuditAction.DELETE : AuditAction.UPDATE,
+        subject: 'CLASSES',
+        targetId: sessionId,
+        description: deletedAt ? 'Soft-deleted class session' : 'Restored class session',
+        actor: { id: actor.id, email: actor.email, role: String(actor.role) },
+      });
+    }
+    return { id: session.id, deletedAt: session.deletedAt };
+  }
+
   async getSessionAttendance(sessionId: string, actor: RequestActor) {
     const session = await this.prisma.classSession.findUnique({
-      where: { id: sessionId },
+      where: { id: sessionId, deletedAt: null },
       include: {
         classBatch: {
           select: {
@@ -1270,7 +1336,7 @@ export class AttendanceService {
     actor: RequestActor,
   ) {
     const session = await this.prisma.classSession.findUnique({
-      where: { id: sessionId },
+      where: { id: sessionId, deletedAt: null },
     });
     if (!session) {
       throw new NotFoundException('Class session not found.');
@@ -1464,6 +1530,7 @@ export class AttendanceService {
       this.prisma.classSession.findMany({
         where: {
           classId,
+          deletedAt: null,
           ...(localDateFilter ? { localDate: localDateFilter } : {}),
         },
         include: {
@@ -1699,6 +1766,7 @@ export class AttendanceService {
         ? await this.prisma.classSession.findMany({
             where: {
               classId: { in: classIds },
+              deletedAt: null,
             },
             include: {
               attendanceRecords: {

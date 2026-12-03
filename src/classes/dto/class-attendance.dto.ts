@@ -180,6 +180,12 @@ export class ListClassSessionsQueryDto {
   })
   @IsBoolean()
   autoGenerate?: boolean;
+
+  @ApiPropertyOptional({ description: 'List only soft-deleted sessions (platform admins only)' })
+  @IsOptional()
+  @Transform(({ value }) => value === 'true' ? true : value === 'false' ? false : value)
+  @IsBoolean()
+  deletedOnly?: boolean;
 }
 
 export class UpdateClassSessionDto extends ClassSessionDetailsDto {
