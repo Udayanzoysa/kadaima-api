@@ -8,6 +8,7 @@ import {
 } from '@nestjs/common';
 import {
   AttemptStatus,
+  AttendanceMarkedSource,
   AttendanceStatus,
   AuditAction,
   ClassBatchStatus,
@@ -47,6 +48,12 @@ import {
   StudentTimetableQueryDto,
   UpdateClassScheduleDto,
 } from './dto/class-schedule.dto';
+import {
+  getHttpMeetingUrl,
+  getJoinOpensAt,
+  getScheduleDelivery,
+  getSessionDelivery,
+} from './session-delivery';
 
 export interface RequestActor {
   id: string;
@@ -58,7 +65,9 @@ export interface RequestActor {
 
 export interface TimetableOccurrence {
   occurrenceKey: string;
-  scheduleId: string;
+  sessionId: string | null;
+  scheduleId: string | null;
+  title: Record<string, string> | null;
   classId: string;
   classTitle: Record<string, string>;
   courseId: string;
@@ -80,7 +89,99 @@ export interface TimetableOccurrence {
   endsAtUtc: string;
   locationType: ClassLocationType;
   locationValue: string | null;
+  mode: ClassLocationType;
+  meetingUrl: string | null;
+  location: string | null;
+  joinOpensAtUtc?: string;
+  attendanceStatus?: AttendanceStatus;
+  markedSource?: AttendanceMarkedSource;
 }
+
+type StudentTimetableOccurrence = TimetableOccurrence & {
+  canJoinOnline: boolean;
+  joinOpensAtUtc: string;
+};
+
+function protectStudentOccurrence(
+  occurrence: TimetableOccurrence,
+): StudentTimetableOccurrence {
+  const location = getHttpMeetingUrl(occurrence.location)
+    ? null
+    : occurrence.location;
+  return {
+    ...occurrence,
+    canJoinOnline: Boolean(occurrence.meetingUrl),
+    location,
+    locationValue: location,
+    meetingUrl: null,
+    joinOpensAtUtc:
+      occurrence.joinOpensAtUtc ??
+      getJoinOpensAt(new Date(occurrence.startsAtUtc)).toISOString(),
+  };
+}
+
+function protectStudentSchedule<
+  T extends { locationType: ClassLocationType; locationValue: string | null },
+>(schedule: T): T {
+  const delivery = getScheduleDelivery(schedule);
+  return {
+    ...schedule,
+    locationValue: getHttpMeetingUrl(delivery.location) ? null : delivery.location,
+  };
+}
+
+type TimetableBatch = {
+  id: string;
+  title: Prisma.JsonValue;
+  grade: string | null;
+  subject: string | null;
+  academicYear: number;
+  startDate: Date | null;
+  endDate: Date | null;
+  course: { id: string; title: Prisma.JsonValue };
+  primaryTeacher: {
+    id: string;
+    email: string;
+    name?: string | null;
+    firstName?: string | null;
+    lastName?: string | null;
+  };
+  schedules: Array<{
+    id: string;
+    weekday: number;
+    localStartTime: string;
+    localEndTime: string;
+    timezone: string;
+    locationType: ClassLocationType;
+    locationValue: string | null;
+    effectiveFrom: Date;
+    effectiveTo: Date | null;
+  }>;
+};
+
+const timetableSessionSelect = {
+  id: true,
+  classId: true,
+  scheduleId: true,
+  scheduleLocalDate: true,
+  title: true,
+  mode: true,
+  joinEarlyMinutes: true,
+  meetingUrl: true,
+  location: true,
+  status: true,
+  localDate: true,
+  startsAtUtc: true,
+  endsAtUtc: true,
+  timezone: true,
+  schedule: { select: { locationType: true, locationValue: true } },
+} satisfies Prisma.ClassSessionSelect;
+
+type TimetableSession = Prisma.ClassSessionGetPayload<{
+  select: typeof timetableSessionSelect & {
+    attendanceRecords: { select: { status: true; markedSource: true } };
+  };
+}>;
 
 const DEFAULT_TIMEZONE = 'Asia/Colombo';
 
@@ -629,9 +730,19 @@ export class ClassesService {
       );
     }
 
+    const now = new Date();
+    const to = new Date(now.getTime() + 14 * 24 * 60 * 60 * 1000);
+    const sessions = await this.getTimetableSessions([classId], now, to, actor.id);
     return {
       ...this.formatBatchResponse(batch),
+      schedules: batch.schedules.map(protectStudentSchedule),
       myEnrollment: enrollment,
+      upcomingSessions: this.expandOccurrencesForBatch(
+        batch,
+        now,
+        to,
+        sessions.get(classId),
+      ).map(protectStudentOccurrence),
     };
   }
 
@@ -916,7 +1027,8 @@ export class ClassesService {
 
   async listSchedules(classId: string, actor: RequestActor) {
     // Verify read access through getClassById
-    await this.getClassById(classId, actor);
+    const batch = await this.getClassById(classId, actor);
+    if ('myEnrollment' in batch && batch.myEnrollment) return batch.schedules;
 
     return this.prisma.classSchedule.findMany({
       where: { classId },
@@ -2133,6 +2245,10 @@ export class ClassesService {
 
     const now = new Date();
     const twoWeeksLater = new Date(now.getTime() + 14 * 24 * 60 * 60 * 1000);
+    const activeClasses = enrollments
+      .filter((enrollment) => enrollment.status === ClassEnrollmentStatus.ACTIVE)
+      .map((enrollment) => enrollment.classBatch.id);
+    const sessions = await this.getTimetableSessions(activeClasses, now, twoWeeksLater, actor.id);
 
     return enrollments.map((enrollment) => {
       const formatted = this.formatBatchResponse(enrollment.classBatch);
@@ -2142,11 +2258,12 @@ export class ClassesService {
             enrollment.classBatch,
             now,
             twoWeeksLater,
+            sessions.get(enrollment.classBatch.id),
           )
         : [];
       return {
         ...formatted,
-        schedules: isActive ? formatted.schedules : [],
+        schedules: isActive ? enrollment.classBatch.schedules.map(protectStudentSchedule) : [],
         enrollment: {
           id: enrollment.id,
           status: enrollment.status,
@@ -2158,7 +2275,7 @@ export class ClassesService {
             ),
           joinedAt: enrollment.joinedAt,
         },
-        nextSession: upcoming[0] ?? null,
+        nextSession: upcoming[0] ? protectStudentOccurrence(upcoming[0]) : null,
       };
     });
   }
@@ -2169,7 +2286,7 @@ export class ClassesService {
   ): Promise<{
     from: string;
     to: string;
-    occurrences: TimetableOccurrence[];
+    occurrences: StudentTimetableOccurrence[];
   }> {
     const now = new Date();
     const fromDate = query.from ? new Date(query.from) : now;
@@ -2194,6 +2311,7 @@ export class ClassesService {
       where: {
         studentId: actor.id,
         status: ClassEnrollmentStatus.ACTIVE,
+        ...(query.classId ? { classId: query.classId } : {}),
         classBatch: {
           status: ClassBatchStatus.Published,
         },
@@ -2205,12 +2323,19 @@ export class ClassesService {
       },
     });
 
+    const sessions = await this.getTimetableSessions(
+      enrollments.map((enrollment) => enrollment.classBatch.id),
+      fromDate,
+      clampedTo,
+      actor.id,
+    );
     const occurrences: TimetableOccurrence[] = [];
     for (const enrollment of enrollments) {
       const batchOccurrences = this.expandOccurrencesForBatch(
         enrollment.classBatch,
         fromDate,
         clampedTo,
+        sessions.get(enrollment.classBatch.id),
       );
       occurrences.push(...batchOccurrences);
     }
@@ -2223,54 +2348,121 @@ export class ClassesService {
     return {
       from: fromDate.toISOString(),
       to: clampedTo.toISOString(),
-      occurrences,
+      occurrences: occurrences.map(protectStudentOccurrence),
     };
   }
 
-  public expandOccurrencesForBatch(
-    batch: {
-      id: string;
-      title: Prisma.JsonValue;
-      courseId: string;
-      grade: string | null;
-      subject: string | null;
-      academicYear: number;
-      startDate: Date | null;
-      endDate: Date | null;
-      course: { id: string; title: Prisma.JsonValue };
-      primaryTeacher: {
-        id: string;
-        email: string;
-        name?: string | null;
-        firstName?: string | null;
-        lastName?: string | null;
-      };
-      schedules: Array<{
-        id: string;
-        weekday: number;
-        localStartTime: string;
-        localEndTime: string;
-        timezone: string;
-        locationType: ClassLocationType;
-        locationValue: string | null;
-        effectiveFrom: Date;
-        effectiveTo: Date | null;
-      }>;
-    },
+  private async getTimetableSessions(
+    classIds: string[],
     fromUtc: Date,
     toUtc: Date,
+    studentId: string,
+  ): Promise<Map<string, TimetableSession[]>> {
+    const byClass = new Map<string, TimetableSession[]>();
+    if (!classIds.length) return byClass;
+
+    const dayMs = 24 * 60 * 60 * 1000;
+    const sourceDateWindow = {
+      gte: new Date(fromUtc.getTime() - dayMs).toISOString().slice(0, 10),
+      lte: new Date(toUtc.getTime() + dayMs).toISOString().slice(0, 10),
+    };
+    const rows = await this.prisma.classSession.findMany({
+      where: {
+        classId: { in: classIds },
+        OR: [
+          { startsAtUtc: { lte: toUtc }, endsAtUtc: { gte: fromUtc } },
+          { scheduleLocalDate: sourceDateWindow },
+          { scheduleId: { not: null }, scheduleLocalDate: null, localDate: sourceDateWindow },
+        ],
+      },
+      select: {
+        ...timetableSessionSelect,
+        attendanceRecords: {
+          where: { studentId },
+          select: { status: true, markedSource: true },
+        },
+      },
+    });
+    for (const row of rows) {
+      const classRows = byClass.get(row.classId);
+      if (classRows) classRows.push(row);
+      else byClass.set(row.classId, [row]);
+    }
+    return byClass;
+  }
+
+  public expandOccurrencesForBatch(
+    batch: TimetableBatch,
+    fromUtc: Date,
+    toUtc: Date,
+    sessions: TimetableSession[] = [],
   ): TimetableOccurrence[] {
     const results: TimetableOccurrence[] = [];
-    if (!batch.schedules?.length) return results;
+    if (!batch.schedules?.length && sessions.length === 0) return results;
+    const batchDetails = {
+      classId: batch.id,
+      classTitle: (batch.title ?? { en: '' }) as Record<string, string>,
+      courseId: batch.course.id,
+      courseTitle: (batch.course.title ?? { en: '' }) as Record<string, string>,
+      grade: batch.grade,
+      subject: batch.subject,
+      academicYear: batch.academicYear,
+      teacher: formatTeacherDisplayName(batch.primaryTeacher),
+    };
+    const existingStarts = new Set<number>();
+    const seenKeys = new Set<string>();
+
+    for (const session of sessions) {
+      existingStarts.add(session.startsAtUtc.getTime());
+      if (session.scheduleId) {
+        seenKeys.add(session.scheduleId + ':' + (session.scheduleLocalDate ?? session.localDate));
+      }
+      if (
+        session.status === ClassSessionStatus.CANCELLED ||
+        session.startsAtUtc > toUtc ||
+        session.endsAtUtc < fromUtc
+      ) {
+        continue;
+      }
+      const { weekday } = getZonedDateInfo(session.startsAtUtc, session.timezone);
+      const timeFormatter = new Intl.DateTimeFormat('en-GB', {
+        timeZone: session.timezone,
+        hour: '2-digit',
+        minute: '2-digit',
+        hourCycle: 'h23',
+      });
+      const delivery = getSessionDelivery(session, session.schedule);
+      const attendance = session.attendanceRecords?.[0];
+      results.push({
+        ...batchDetails,
+        ...delivery,
+        occurrenceKey: 'session:' + session.id,
+        sessionId: session.id,
+        scheduleId: session.scheduleId,
+        title: session.title as Record<string, string> | null,
+        weekday,
+        localDate: session.localDate,
+        localStartTime: timeFormatter.format(session.startsAtUtc),
+        localEndTime: timeFormatter.format(session.endsAtUtc),
+        timezone: session.timezone,
+        startsAtUtc: session.startsAtUtc.toISOString(),
+        endsAtUtc: session.endsAtUtc.toISOString(),
+        joinOpensAtUtc: getJoinOpensAt(session.startsAtUtc, session.joinEarlyMinutes).toISOString(),
+        attendanceStatus: attendance?.status,
+        markedSource: attendance?.markedSource,
+        locationType: delivery.mode,
+        locationValue:
+          delivery.meetingUrl ?? delivery.location ??
+          (!session.mode ? session.schedule?.locationValue ?? null : null),
+      });
+    }
 
     // Walk day-by-day from (fromUtc - 1 day) to (toUtc + 1 day) to cover timezone boundaries
     const cursorStartMs = fromUtc.getTime() - 24 * 60 * 60 * 1000;
     const cursorEndMs = toUtc.getTime() + 24 * 60 * 60 * 1000;
     const dayStepMs = 24 * 60 * 60 * 1000;
 
-    const seenKeys = new Set<string>();
-
-    for (const schedule of batch.schedules) {
+    for (const schedule of batch.schedules ?? []) {
       const tz = schedule.timezone || DEFAULT_TIMEZONE;
 
       for (let ms = cursorStartMs; ms <= cursorEndMs; ms += dayStepMs) {
@@ -2284,6 +2476,7 @@ export class ClassesService {
 
         const startsAt = localDateTimeToUtc(ymd, schedule.localStartTime, tz);
         const endsAt = localDateTimeToUtc(ymd, schedule.localEndTime, tz);
+        if (existingStarts.has(startsAt.getTime())) continue;
 
         if (endsAt.getTime() < fromUtc.getTime()) continue;
         if (startsAt.getTime() > toUtc.getTime()) continue;
@@ -2314,19 +2507,12 @@ export class ClassesService {
         }
 
         results.push({
+          ...batchDetails,
+          ...getScheduleDelivery(schedule),
           occurrenceKey,
+          sessionId: null,
           scheduleId: schedule.id,
-          classId: batch.id,
-          classTitle: (batch.title ?? { en: '' }) as Record<string, string>,
-          courseId: batch.course.id,
-          courseTitle: (batch.course.title ?? { en: '' }) as Record<
-            string,
-            string
-          >,
-          grade: batch.grade,
-          subject: batch.subject,
-          academicYear: batch.academicYear,
-          teacher: formatTeacherDisplayName(batch.primaryTeacher),
+          title: null,
           weekday: schedule.weekday,
           localDate: ymd,
           localStartTime: schedule.localStartTime,

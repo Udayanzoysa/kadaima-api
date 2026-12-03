@@ -1,5 +1,9 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { AttendanceStatus, ClassSessionStatus } from '@prisma/client';
+import {
+  AttendanceStatus,
+  ClassLocationType,
+  ClassSessionStatus,
+} from '@prisma/client';
 import { Transform, Type } from 'class-transformer';
 import {
   ArrayMaxSize,
@@ -7,16 +11,90 @@ import {
   IsBoolean,
   IsDateString,
   IsEnum,
+  IsInt,
   IsOptional,
   IsString,
   IsUUID,
   Matches,
+  Max,
   MaxLength,
+  Min,
   ValidateNested,
 } from 'class-validator';
 import { LocalizedTextDto } from '../../quiz/dto/localized-text.dto';
 
-export class CreateClassSessionDto {
+class ClassSessionDetailsDto {
+  @ApiPropertyOptional({ example: '2026-10-31' })
+  @IsOptional()
+  @IsDateString({ strict: true })
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  date?: string;
+
+  @ApiPropertyOptional({ example: '09:00' })
+  @IsOptional()
+  @Matches(/^([01]\d|2[0-3]):[0-5]\d$/)
+  startTime?: string;
+
+  @ApiPropertyOptional({ example: '11:00' })
+  @IsOptional()
+  @Matches(/^([01]\d|2[0-3]):[0-5]\d$/)
+  endTime?: string;
+
+  @ApiPropertyOptional({ example: 'Asia/Colombo', default: 'Asia/Colombo' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  timezone?: string;
+
+  @ApiPropertyOptional({ type: LocalizedTextDto })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => LocalizedTextDto)
+  title?: LocalizedTextDto | null;
+
+  @ApiPropertyOptional({ enum: ClassLocationType })
+  @IsOptional()
+  @IsEnum(ClassLocationType)
+  mode?: ClassLocationType;
+
+  @ApiPropertyOptional({ example: 'https://meet.google.com/abc-defg-hij', maxLength: 500 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  meetingUrl?: string | null;
+
+  @ApiPropertyOptional({ example: 'Room 3, Nugegoda', maxLength: 500 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  location?: string | null;
+
+  @ApiPropertyOptional({ default: true })
+  @IsOptional()
+  @IsBoolean()
+  autoAttendance?: boolean;
+
+  @ApiPropertyOptional({ default: 15, minimum: 0, maximum: 120 })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(120)
+  joinEarlyMinutes?: number;
+
+  @ApiPropertyOptional({ default: 15, minimum: 0, maximum: 120 })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(120)
+  lateAfterMinutes?: number;
+
+  @ApiPropertyOptional({ format: 'uuid', nullable: true })
+  @IsOptional()
+  @IsUUID()
+  replayResourceId?: string | null;
+}
+
+export class CreateClassSessionDto extends ClassSessionDetailsDto {
   @ApiPropertyOptional({
     description:
       'When true, idempotently generates sessions from active recurring schedules over [from, to].',
@@ -69,18 +147,6 @@ export class CreateClassSessionDto {
   })
   localDate?: string;
 
-  @ApiPropertyOptional({ example: 'Asia/Colombo', default: 'Asia/Colombo' })
-  @IsOptional()
-  @IsString()
-  @MaxLength(64)
-  timezone?: string;
-
-  @ApiPropertyOptional({ type: LocalizedTextDto })
-  @IsOptional()
-  @ValidateNested()
-  @Type(() => LocalizedTextDto)
-  title?: LocalizedTextDto | null;
-
   @ApiPropertyOptional()
   @IsOptional()
   @IsUUID()
@@ -116,17 +182,11 @@ export class ListClassSessionsQueryDto {
   autoGenerate?: boolean;
 }
 
-export class UpdateClassSessionDto {
+export class UpdateClassSessionDto extends ClassSessionDetailsDto {
   @ApiPropertyOptional({ enum: ClassSessionStatus })
   @IsOptional()
   @IsEnum(ClassSessionStatus)
   status?: ClassSessionStatus;
-
-  @ApiPropertyOptional({ type: LocalizedTextDto })
-  @IsOptional()
-  @ValidateNested()
-  @Type(() => LocalizedTextDto)
-  title?: LocalizedTextDto | null;
 
   @ApiPropertyOptional({ maxLength: 500 })
   @IsOptional()

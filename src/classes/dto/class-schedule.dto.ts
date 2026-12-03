@@ -4,6 +4,7 @@ import {
   IsInt,
   IsOptional,
   IsString,
+  IsUUID,
   Matches,
   Max,
   MaxLength,
@@ -111,6 +112,11 @@ export class UpdateClassScheduleDto {
 }
 
 export class StudentTimetableQueryDto {
+  @ApiProperty({ required: false, description: 'Filter to an active class enrollment' })
+  @IsUUID()
+  @IsOptional()
+  classId?: string;
+
   @ApiProperty({ required: false, description: 'ISO date/datetime start of window' })
   @IsDateString()
   @IsOptional()

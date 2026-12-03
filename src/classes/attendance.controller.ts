@@ -2,6 +2,8 @@ import {
   Body,
   Controller,
   Get,
+  Header,
+  HttpCode,
   Param,
   ParseUUIDPipe,
   Patch,
@@ -12,8 +14,9 @@ import {
   Res,
   UseGuards,
 } from '@nestjs/common';
-import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiOperation, ApiPropertyOptional, ApiTags } from '@nestjs/swagger';
 import { AuditAction } from '@prisma/client';
+import { IsDateString, IsOptional, IsUUID, Matches } from 'class-validator';
 import type { Response } from 'express';
 import { Audit } from '../audit/audit-log.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
@@ -26,6 +29,24 @@ import {
   StudentAttendanceQueryDto,
   UpdateClassSessionDto,
 } from './dto/class-attendance.dto';
+
+class JoinClassSessionDto {
+  @ApiPropertyOptional({ format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
+  sessionId?: string;
+
+  @ApiPropertyOptional({ format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
+  scheduleId?: string;
+
+  @ApiPropertyOptional({ example: '2026-12-03' })
+  @IsOptional()
+  @IsDateString({ strict: true })
+  @Matches(/^\d{4}-\d{2}-\d{2}$/)
+  localDate?: string;
+}
 
 @ApiTags('Class Sessions & Attendance')
 @ApiBearerAuth()
@@ -164,6 +185,18 @@ export class AttendanceController {
     @Req() req: any,
   ) {
     return this.attendanceService.getStudentAttendance(req.user, query);
+  }
+
+  @Post('students/me/classes/:classId/sessions/join')
+  @HttpCode(200)
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({ summary: 'Join a scheduled session as an active student' })
+  joinClassSession(
+    @Param('classId', ParseUUIDPipe) classId: string,
+    @Body() dto: JoinClassSessionDto,
+    @Req() req: any,
+  ) {
+    return this.attendanceService.joinClassSession(classId, dto, req.user);
   }
 }
 

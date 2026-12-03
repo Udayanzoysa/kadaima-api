@@ -1245,6 +1245,8 @@ model LessonResource {
   createdAt      DateTime                   @default(now()) @map("created_at")
   updatedAt      DateTime                   @updatedAt @map("updated_at")
 
+  replaySessions ClassSession[]
+
   @@index([lessonId, sortOrder])
   @@map("lesson_resources")
 }
@@ -1307,18 +1309,32 @@ enum AttendanceStatus {
   UNMARKED
 }
 
+enum AttendanceMarkedSource {
+  MANUAL
+  AUTO_JOIN_LINK
+}
+
 model ClassSession {
   id                 String             @id @default(uuid()) @db.Uuid
   classId            String             @map("class_id") @db.Uuid
   classBatch         ClassBatch         @relation(fields: [classId], references: [id], onDelete: Cascade)
   scheduleId         String?            @map("schedule_id") @db.Uuid
   schedule           ClassSchedule?     @relation(fields: [scheduleId], references: [id], onDelete: SetNull)
+  scheduleLocalDate  String?            @map("schedule_local_date") @db.VarChar(10)
   startsAtUtc        DateTime           @map("starts_at_utc")
   endsAtUtc          DateTime           @map("ends_at_utc")
   localDate          String             @map("local_date") @db.VarChar(10)
   timezone           String             @default("Asia/Colombo") @db.VarChar(64)
   status             ClassSessionStatus @default(SCHEDULED)
   title              Json?
+  mode               ClassLocationType?
+  meetingUrl         String?            @map("meeting_url") @db.VarChar(500)
+  location           String?            @db.VarChar(500)
+  autoAttendance     Boolean            @default(true) @map("auto_attendance")
+  joinEarlyMinutes   Int                @default(15) @map("join_early_minutes")
+  lateAfterMinutes   Int                @default(15) @map("late_after_minutes")
+  replayResourceId   String?            @map("replay_resource_id") @db.Uuid
+  replayResource     LessonResource?    @relation(fields: [replayResourceId], references: [id], onDelete: SetNull)
   cancellationReason String?            @map("cancellation_reason") @db.VarChar(500)
   isLocked           Boolean            @default(false) @map("is_locked")
   createdAt          DateTime           @default(now()) @map("created_at")
@@ -1328,8 +1344,10 @@ model ClassSession {
   attendanceChanges  AttendanceChange[]
 
   @@unique([classId, startsAtUtc])
+  @@unique([scheduleId, scheduleLocalDate])
   @@index([classId, localDate])
   @@index([classId, status])
+  @@index([replayResourceId])
   @@map("class_sessions")
 }
 
@@ -1344,6 +1362,8 @@ model AttendanceRecord {
   markedById     String?          @map("marked_by") @db.Uuid
   markedBy       User?            @relation("TeacherAttendanceMarked", fields: [markedById], references: [id], onDelete: SetNull)
   markedAt       DateTime         @default(now()) @map("marked_at")
+  joinedAt       DateTime?        @map("joined_at")
+  markedSource   AttendanceMarkedSource @default(MANUAL) @map("marked_source")
   updatedAt      DateTime         @updatedAt @map("updated_at")
 
   changes        AttendanceChange[]

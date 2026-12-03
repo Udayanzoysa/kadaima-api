@@ -4,6 +4,7 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import {
+  AttendanceMarkedSource,
   AttendanceStatus,
   ClassBatchStatus,
   ClassEnrollmentStatus,
@@ -250,6 +251,8 @@ describe('ClassesService, LessonsService, AttendanceService & BillingService (Ph
         findMany: jest.fn().mockResolvedValue([]),
       },
       classSession: {
+        create: jest.fn(),
+        createMany: jest.fn().mockResolvedValue({ count: 1 }),
         upsert: jest.fn(),
         findUnique: jest.fn(),
         findMany: jest.fn().mockResolvedValue([]),
@@ -398,6 +401,7 @@ describe('ClassesService, LessonsService, AttendanceService & BillingService (Ph
         studentEnrolled,
       );
       expect(allowed.id).toBe(sampleBatch.id);
+      expect(JSON.stringify(allowed)).not.toContain(sampleBatch.schedules[0].locationValue);
 
       prismaMock.classEnrollment.findUnique.mockResolvedValueOnce(null);
       await expect(
@@ -447,6 +451,102 @@ describe('ClassesService, LessonsService, AttendanceService & BillingService (Ph
       // 09:00 Asia/Colombo (UTC+05:30) == 03:30 UTC
       expect(occ.startsAtUtc).toBe('2026-10-31T03:30:00.000Z');
       expect(occ.endsAtUtc).toBe('2026-10-31T05:30:00.000Z');
+      expect(occ.canJoinOnline).toBe(true);
+      expect(occ.joinOpensAtUtc).toBe('2026-10-31T03:15:00.000Z');
+      expect(occ.meetingUrl).toBeNull();
+      expect(occ.locationValue).toBeNull();
+    });
+
+    it('returns manual session details and suppresses cancelled and moved recurring slots', async () => {
+      const schedule = sampleBatch.schedules[0];
+      prismaMock.classSession.findMany.mockResolvedValueOnce([
+        {
+          id: 'moved-session',
+          classId: sampleBatch.id,
+          scheduleId: schedule.id,
+          scheduleLocalDate: '2026-10-31',
+          title: { en: 'Rescheduled theory' },
+          mode: ClassLocationType.PHYSICAL,
+          location: 'Hall A',
+          meetingUrl: null,
+          startsAtUtc: new Date('2026-11-01T04:30:00.000Z'),
+          endsAtUtc: new Date('2026-11-01T06:30:00.000Z'),
+          localDate: '2026-11-01',
+          timezone: 'Asia/Colombo',
+          status: ClassSessionStatus.SCHEDULED,
+          schedule,
+        },
+        {
+          id: 'workshop-session',
+          classId: sampleBatch.id,
+          scheduleId: null,
+          title: { en: 'Workshop' },
+          mode: ClassLocationType.HYBRID,
+          location: 'Room 2',
+          meetingUrl: 'https://meet.google.com/workshop',
+          startsAtUtc: new Date('2026-11-06T03:30:00.000Z'),
+          endsAtUtc: new Date('2026-11-06T05:30:00.000Z'),
+          localDate: '2026-11-06',
+          timezone: 'Asia/Colombo',
+          status: ClassSessionStatus.SCHEDULED,
+        },
+        {
+          id: 'cancelled-session',
+          classId: sampleBatch.id,
+          scheduleId: schedule.id,
+          scheduleLocalDate: null,
+          startsAtUtc: new Date('2026-11-07T03:30:00.000Z'),
+          endsAtUtc: new Date('2026-11-07T05:30:00.000Z'),
+          localDate: '2026-11-07',
+          status: ClassSessionStatus.CANCELLED,
+        },
+      ]);
+      const result = await service.getStudentTimetable(studentEnrolled, {
+        classId: sampleBatch.id,
+        from: '2026-10-30T00:00:00.000Z',
+        to: '2026-11-08T23:59:59.000Z',
+      });
+      expect(prismaMock.classEnrollment.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            classId: sampleBatch.id,
+            studentId: studentEnrolled.id,
+            status: ClassEnrollmentStatus.ACTIVE,
+            classBatch: { status: ClassBatchStatus.Published },
+          },
+        }),
+      );
+      expect(result.occurrences).toMatchObject([
+        {
+          sessionId: 'moved-session',
+          localStartTime: '10:00',
+          mode: ClassLocationType.PHYSICAL,
+          location: 'Hall A',
+          meetingUrl: null,
+        },
+        {
+          sessionId: 'workshop-session',
+          scheduleId: null,
+          localStartTime: '09:00',
+          title: { en: 'Workshop' },
+          mode: ClassLocationType.HYBRID,
+          location: 'Room 2',
+          meetingUrl: null,
+          locationValue: 'Room 2',
+          canJoinOnline: true,
+          joinOpensAtUtc: '2026-11-06T03:15:00.000Z',
+        },
+      ]);
+      expect(JSON.stringify(result)).not.toContain('https://meet.google.com/workshop');
+    });
+
+    it('does not look up private session details without an active timetable enrollment', async () => {
+      prismaMock.classEnrollment.findMany.mockResolvedValueOnce([]);
+      const result = await service.getStudentTimetable(studentUnenrolled, {
+        classId: sampleBatch.id,
+      });
+      expect(result.occurrences).toEqual([]);
+      expect(prismaMock.classSession.findMany).not.toHaveBeenCalled();
     });
   });
 
@@ -878,6 +978,143 @@ describe('ClassesService, LessonsService, AttendanceService & BillingService (Ph
       schedule: sampleBatch.schedules[0],
     };
 
+    beforeEach(() => {
+      prismaMock.$queryRaw = jest.fn().mockResolvedValue([
+        { id: sampleSession.id, status: sampleSession.status, isLocked: false },
+      ]);
+    });
+
+    it('creates an ad-hoc workshop in class-local time without a recurring schedule', async () => {
+      const draftBatch = { ...sampleBatch, status: ClassBatchStatus.Draft, schedules: [] };
+      prismaMock.classBatch.findUnique.mockResolvedValueOnce(draftBatch);
+      prismaMock.classSession.create.mockImplementationOnce(({ data }) => ({
+        id: 'workshop',
+        ...data,
+      }));
+      const title = { en: 'Python workshop', si: '', ta: '' };
+      const result = await attendanceService.createOrGenerateSessions(
+        sampleBatch.id,
+        {
+          date: '2026-10-31',
+          startTime: '09:30',
+          endTime: '11:00',
+          title,
+          mode: ClassLocationType.HYBRID,
+          meetingUrl: 'https://zoom.us/j/123456789',
+          location: 'Room 3',
+        },
+        teacherA,
+      );
+      expect(result).toMatchObject({
+        id: 'workshop',
+        scheduleId: null,
+        startsAtUtc: new Date('2026-10-31T04:00:00.000Z'),
+        endsAtUtc: new Date('2026-10-31T05:30:00.000Z'),
+        title: { en: 'Python workshop' },
+        mode: ClassLocationType.HYBRID,
+        meetingUrl: 'https://zoom.us/j/123456789',
+        location: 'Room 3',
+      });
+      expect(prismaMock.classSchedule.findFirst).not.toHaveBeenCalled();
+    });
+
+    it('rejects invalid local dates and unsafe meeting links before writing a session', async () => {
+      const validTime = { date: '2026-10-31', startTime: '09:00', endTime: '11:00' };
+      await expect(
+        attendanceService.createOrGenerateSessions(
+          sampleBatch.id,
+          { ...validTime, date: '2026-10-32' },
+          teacherA,
+        ),
+      ).rejects.toThrow(BadRequestException);
+      await expect(
+        attendanceService.createOrGenerateSessions(
+          sampleBatch.id,
+          { ...validTime, meetingUrl: 'javascript:alert(1)' },
+          teacherA,
+        ),
+      ).rejects.toThrow(BadRequestException);
+      expect(prismaMock.classSession.create).not.toHaveBeenCalled();
+    });
+
+    it('keeps the existing delivery and recurrence when a legacy UTC creation is retried', async () => {
+      prismaMock.classSession.upsert.mockResolvedValueOnce({
+        ...sampleSession,
+        mode: ClassLocationType.HYBRID,
+        meetingUrl: 'https://zoom.us/j/123456789',
+        location: 'Room 2',
+      });
+      const result = await attendanceService.createOrGenerateSessions(
+        sampleBatch.id,
+        {
+          startsAtUtc: sampleSession.startsAtUtc.toISOString(),
+          endsAtUtc: sampleSession.endsAtUtc.toISOString(),
+        },
+        teacherA,
+      );
+      expect(result).toMatchObject({
+        mode: ClassLocationType.HYBRID,
+        meetingUrl: 'https://zoom.us/j/123456789',
+        location: 'Room 2',
+      });
+      const { update } = prismaMock.classSession.upsert.mock.calls[0][0];
+      expect(update).not.toHaveProperty('mode');
+      expect(update).not.toHaveProperty('scheduleId');
+      expect(update).not.toHaveProperty('scheduleLocalDate');
+      expect(update).not.toHaveProperty('isLocked');
+    });
+
+    it('snapshots recurring delivery and does not recreate a moved occurrence', async () => {
+      const schedule = sampleBatch.schedules[0];
+      prismaMock.classSession.findMany.mockResolvedValueOnce([
+        { scheduleId: schedule.id, scheduleLocalDate: '2026-10-31', localDate: '2026-11-01' },
+      ]);
+      const result = await attendanceService.createOrGenerateSessions(
+        sampleBatch.id,
+        { generateFromSchedule: true, from: '2026-10-31', to: '2026-11-07' },
+        teacherA,
+      );
+      expect(result).toMatchObject({ mode: 'GENERATED', generatedCount: 1 });
+      expect(prismaMock.classSession.createMany).toHaveBeenCalledWith({
+        data: [
+          expect.objectContaining({
+            classId: sampleBatch.id,
+            scheduleId: schedule.id,
+            scheduleLocalDate: '2026-11-07',
+            mode: ClassLocationType.ONLINE,
+            meetingUrl: schedule.locationValue,
+            location: null,
+          }),
+        ],
+        skipDuplicates: true,
+      });
+    });
+
+    it('keeps the weekly source date when rescheduling a legacy session', async () => {
+      prismaMock.classSession.findUnique.mockResolvedValueOnce({
+        ...sampleSession,
+        mode: null,
+      });
+      prismaMock.classSession.update.mockImplementationOnce(({ data }) => ({
+        ...sampleSession,
+        ...data,
+      }));
+      const updated = await attendanceService.updateClassSession(
+        sampleBatch.id,
+        sampleSession.id,
+        { date: '2026-11-01', mode: ClassLocationType.PHYSICAL, location: 'Room 2' },
+        teacherA,
+      );
+      expect(updated).toMatchObject({
+        scheduleLocalDate: '2026-10-31',
+        localDate: '2026-11-01',
+        startsAtUtc: new Date('2026-11-01T03:30:00.000Z'),
+        mode: ClassLocationType.PHYSICAL,
+        location: 'Room 2',
+        meetingUrl: null,
+      });
+    });
+
     it('prevents Teacher B from marking attendance on Teacher A session and blocks marking a student from another batch', async () => {
       prismaMock.classSession.findUnique.mockResolvedValue(sampleSession);
 
@@ -1091,6 +1328,47 @@ describe('ClassesService, LessonsService, AttendanceService & BillingService (Ph
           }),
         }),
       );
+    });
+
+    it('keeps a new auto-join mark during a stale blank save, and allows an audited override', async () => {
+      prismaMock.classSession.findUnique.mockResolvedValue(sampleSession);
+      const autoMark = {
+        id: 'auto-rec',
+        studentId: studentEnrolled.id,
+        status: AttendanceStatus.LATE,
+        markedSource: AttendanceMarkedSource.AUTO_JOIN_LINK,
+        markedAt: sampleSession.startsAtUtc,
+        joinedAt: sampleSession.startsAtUtc,
+      };
+      const draft = {
+        records: [{ studentId: studentEnrolled.id, status: AttendanceStatus.UNMARKED }],
+        markSessionCompleted: false,
+      };
+      prismaMock.attendanceRecord.findMany.mockResolvedValue([autoMark]);
+      await attendanceService.putSessionAttendance(sampleSession.id, draft, teacherA);
+      expect(prismaMock.attendanceRecord.upsert).not.toHaveBeenCalled();
+      expect(prismaMock.attendanceChange.create).not.toHaveBeenCalled();
+
+      prismaMock.attendanceRecord.upsert.mockResolvedValue({ id: autoMark.id });
+      await attendanceService.putSessionAttendance(sampleSession.id, {
+        ...draft,
+        reason: 'Clear incorrect attendance',
+      }, teacherA);
+      expect(prismaMock.attendanceRecord.upsert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          update: expect.objectContaining({
+            status: AttendanceStatus.UNMARKED,
+            markedSource: AttendanceMarkedSource.MANUAL,
+          }),
+        }),
+      );
+      expect(prismaMock.attendanceChange.create).toHaveBeenCalledWith({
+        data: expect.objectContaining({
+          previousStatus: AttendanceStatus.LATE,
+          newStatus: AttendanceStatus.UNMARKED,
+          reason: 'Clear incorrect attendance',
+        }),
+      });
     });
 
     it('calculates attendance percentage consistently across teacher summary and student history (excluding EXCUSED and UNMARKED from denominator)', async () => {
@@ -2182,7 +2460,7 @@ describe('ClassesService, LessonsService, AttendanceService & BillingService (Ph
           submittedAt: new Date('2026-10-20T12:00:00.000Z'),
         },
       ]);
-      prismaMock.classSession.findMany.mockResolvedValueOnce([
+      prismaMock.classSession.findMany.mockImplementation(({ select }) => select ? [] : [
         {
           id: 's-1',
           classId: sampleBatch.id,
