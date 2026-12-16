@@ -127,9 +127,7 @@ export class UsersController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: AdminPasswordResetDto,
   ) {
-    return this.authService.issueAdminPasswordReset(actor.id, id, dto.delivery, {
-      rootAccountOnly: true,
-    });
+    return this.authService.issueAdminPasswordReset(actor.id, id, dto.delivery);
   }
 
   @Post(':id/soft-delete')

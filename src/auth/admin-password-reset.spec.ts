@@ -32,10 +32,10 @@ const owner = {
   role: Role.SUPER_ADMIN,
 };
 
-function setup() {
+function setup(environment = 'test') {
   const user = {
     findUnique: jest.fn(({ where }) =>
-      where.id === actor.id ? actor : target,
+      [actor, owner, target].find((account) => account.id === where.id),
     ),
     findFirst: jest.fn().mockResolvedValue(target),
     update: jest.fn().mockResolvedValue({}),
@@ -60,7 +60,7 @@ function setup() {
     prisma as unknown as PrismaService,
     new JwtService(),
     events,
-    new ConfigService({ RESET_TOKEN_TTL: 600 }),
+    new ConfigService({ RESET_TOKEN_TTL: 600, NODE_ENV: environment }),
     {} as AuditService,
     mail as unknown as MailService,
   );
@@ -74,11 +74,11 @@ function recoveryParams(resetUrl: string) {
   return { url, token: params.get('code')!, email: params.get('email')! };
 }
 
-describe('Super Admin password recovery', () => {
+describe('Administrator password recovery', () => {
   it('issues a short-lived manual link and stores a digest isolated from invite codes', async () => {
     const { auth, passwordResetToken, mail, user } = setup();
     const result = await auth.issueAdminPasswordReset(
-      actor.id,
+      owner.id,
       target.id,
       'manual',
     );
@@ -89,7 +89,7 @@ describe('Super Admin password recovery', () => {
     expect(url.pathname).toBe('/reset-password');
     expect(url.search).toBe('');
     expect(email).toBe(target.email);
-    expect(token).toMatch(/^admin\.[A-Za-z0-9_-]{43}$/);
+    expect(token).toMatch(/^owner\.[A-Za-z0-9_-]{43}$/);
     expect(new Date(result.expiresAt).getTime() - Date.now()).toBeGreaterThan(
       590_000,
     );
@@ -106,17 +106,18 @@ describe('Super Admin password recovery', () => {
     expect(user.update).not.toHaveBeenCalled();
   });
 
-  it('emails the link to the stored address and omits it from the response', async () => {
-    const { auth, mail } = setup();
+  it('emails a protected HTTPS link to the stored address and omits it from the response', async () => {
+    const { auth, mail } = setup('production');
 
     await expect(
-      auth.issueAdminPasswordReset(actor.id, target.id, 'email'),
+      auth.issueAdminPasswordReset(owner.id, target.id, 'email'),
     ).resolves.toEqual({ delivery: 'email' });
     expect(mail.sendPasswordResetLink).toHaveBeenCalledWith({
       to: target.email,
       userName: target.firstName,
-      resetUrl: expect.stringContaining('/reset-password#channel=EMAIL'),
+      resetUrl: expect.stringContaining('https://kadaima.com/reset-password#channel=EMAIL'),
       expiresMinutes: 10,
+      protectedSmtp: true,
     });
   });
 
@@ -127,7 +128,7 @@ describe('Super Admin password recovery', () => {
     );
 
     await expect(
-      auth.issueAdminPasswordReset(actor.id, target.id, 'email'),
+      auth.issueAdminPasswordReset(owner.id, target.id, 'email'),
     ).rejects.toMatchObject({
       status: 503,
       message: expect.stringContaining('manual reset link'),
@@ -143,17 +144,16 @@ describe('Super Admin password recovery', () => {
     [{ status: 'Inactive' }, {}, 403],
     [{}, { status: 'Inactive' }, 400],
     [{}, { status: 'Suspended' }, 400],
-    [{}, { role: Role.SUPER_ADMIN }, 403],
   ])(
     'rejects accounts outside the reset scope (%#)',
     async (actorPatch, targetPatch, status) => {
       const { auth, user, passwordResetToken } = setup();
       user.findUnique
-        .mockResolvedValueOnce({ ...actor, ...actorPatch })
+        .mockResolvedValueOnce({ ...owner, ...actorPatch })
         .mockResolvedValueOnce({ ...target, ...targetPatch });
 
       await expect(
-        auth.issueAdminPasswordReset(actor.id, target.id, 'manual'),
+        auth.issueAdminPasswordReset(owner.id, target.id, 'manual'),
       ).rejects.toMatchObject({ status });
       expect(passwordResetToken.create).not.toHaveBeenCalled();
     },
@@ -162,10 +162,10 @@ describe('Super Admin password recovery', () => {
   it('allows the locked owner to issue a link to another active Super Admin', async () => {
     const { auth, user } = setup();
     user.findUnique
-      .mockResolvedValueOnce({ ...actor, email: PLATFORM_OWNER_EMAIL })
+      .mockResolvedValueOnce(owner)
       .mockResolvedValueOnce({ ...target, role: Role.SUPER_ADMIN });
     const result = await auth.issueAdminPasswordReset(
-      actor.id,
+      owner.id,
       target.id,
       'manual',
     );
@@ -242,12 +242,32 @@ describe('Super Admin password recovery', () => {
     },
   );
 
-  it('limits the production endpoint to the root account', async () => {
-    const { auth, passwordResetToken } = setup();
-    await expect(auth.issueAdminPasswordReset(actor.id, target.id, 'email', {
-      rootAccountOnly: true,
-    })).rejects.toMatchObject({ status: 403 });
-    expect(passwordResetToken.create).not.toHaveBeenCalled();
+  describe.each(['email', 'manual'] as const)('%s delivery permissions', (delivery) => {
+    it.each([Role.USER, Role.CUSTOMER_ADMIN, Role.SUPER_ADMIN])(
+      'requires the root owner for an active %s target',
+      async (role) => {
+        const { auth, user, mail, passwordResetToken } = setup();
+        user.findUnique.mockResolvedValueOnce(actor).mockResolvedValueOnce({ ...target, role });
+        await expect(auth.issueAdminPasswordReset(actor.id, target.id, delivery))
+          .rejects.toMatchObject({ status: 403 });
+        expect(passwordResetToken.create).not.toHaveBeenCalled();
+        expect(mail.sendPasswordResetLink).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  it('replaces the emailed link when the root owner issues a manual link', async () => {
+    const { auth, mail, passwordResetToken } = setup();
+    await auth.issueAdminPasswordReset(owner.id, target.id, 'email');
+    const emailedLink = mail.sendPasswordResetLink.mock.calls[0][0].resetUrl;
+    const result = await auth.issueAdminPasswordReset(owner.id, target.id, 'manual');
+    if (result.delivery !== 'manual') throw new Error('Missing manual reset link');
+    expect(result.resetUrl).not.toBe(emailedLink);
+    expect(passwordResetToken.updateMany).toHaveBeenLastCalledWith({
+      where: { userId: target.id, channel: 'EMAIL', isUsed: false, token: { startsWith: 'admin-reset:' } },
+      data: { isUsed: true },
+    });
+    expect(mail.sendPasswordResetLink).toHaveBeenCalledTimes(1);
   });
 
   it('keeps the regular self-service recovery path for other admins', async () => {
@@ -303,7 +323,7 @@ describe('Super Admin password recovery', () => {
   it('claims the reset link before writing the password and rejects a concurrent replay', async () => {
     const { auth, user, passwordResetToken, emit } = setup();
     const result = await auth.issueAdminPasswordReset(
-      actor.id,
+      owner.id,
       target.id,
       'manual',
     );
@@ -328,6 +348,7 @@ describe('Super Admin password recovery', () => {
     };
 
     await auth.resetPassword(form);
+    expect(user.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: { email: target.email } }));
     expect(passwordResetToken.updateMany).toHaveBeenCalledWith(claim);
     expect(user.update).toHaveBeenCalledTimes(1);
     expect(emit).toHaveBeenCalledTimes(1);
@@ -348,7 +369,7 @@ describe('Super Admin password recovery', () => {
   it('rejects redemption if the account was deactivated after the link was issued', async () => {
     const { auth, user, passwordResetToken } = setup();
     const result = await auth.issueAdminPasswordReset(
-      actor.id,
+      owner.id,
       target.id,
       'manual',
     );

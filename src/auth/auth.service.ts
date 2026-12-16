@@ -441,7 +441,6 @@ export class AuthService {
     actorId: string,
     targetId: string,
     delivery: 'email' | 'manual',
-    options?: { rootAccountOnly: boolean },
   ): Promise<
     | { delivery: 'email' }
     | { delivery: 'manual'; resetUrl: string; expiresAt: string }
@@ -464,7 +463,6 @@ export class AuthService {
           where: { id: targetId },
           select: {
             email: true,
-            role: true,
             status: true,
             name: true,
             firstName: true,
@@ -474,9 +472,6 @@ export class AuthService {
 
         const actorIsOwner = isRootPlatformOwner(actor);
         const targetIsOwner = isRootPlatformOwner(target);
-        if (options?.rootAccountOnly && !targetIsOwner) {
-          throw new ForbiddenException('This password reset is available for the root account only.');
-        }
         if (actorId === targetId && !targetIsOwner) {
           throw new BadRequestException(
             'Use the sign-in password reset to reset your own password.',
@@ -487,13 +482,9 @@ export class AuthService {
             'Password reset for the platform owner is available by email only.',
           );
         }
-        if (
-          target.role === Role.SUPER_ADMIN &&
-          !targetIsOwner &&
-          !actorIsOwner
-        ) {
+        if (!targetIsOwner && !actorIsOwner) {
           throw new ForbiddenException(
-            'This account is protected from administrator password resets.',
+            'Only the root platform owner can reset another user’s password.',
           );
         }
         if (target.status !== 'Active') {
@@ -502,8 +493,7 @@ export class AuthService {
           );
         }
 
-        const otherAccountScope = actorIsOwner ? 'owner' : 'admin';
-        const scope = targetIsOwner ? 'root' : otherAccountScope;
+        const scope = targetIsOwner ? 'root' : 'owner';
         const token = `${scope}.${randomBytes(32).toString('base64url')}`;
         const expiresAt = new Date(Date.now() + ttlSeconds * 1000);
         const record = await this.replacePasswordResetToken(tx, {
@@ -513,9 +503,10 @@ export class AuthService {
           destination: target.email,
           expiresAt,
         });
-        const frontendOrigin = targetIsOwner && this.config.get('NODE_ENV') === 'production'
-          ? 'https://kadaima.com'
-          : this.mailService.getFrontendUrl();
+        const frontendOrigin =
+          this.config.get('NODE_ENV') === 'production'
+            ? 'https://kadaima.com'
+            : this.mailService.getFrontendUrl();
         const resetUrl = new URL('/reset-password', frontendOrigin);
         resetUrl.hash = new URLSearchParams({
           channel: PasswordResetChannel.EMAIL,
@@ -547,7 +538,7 @@ export class AuthService {
         to: email,
         userName: userName || undefined,
         resetUrl,
-        ...(targetIsOwner && { protectedSmtp: true }),
+        protectedSmtp: true,
         expiresMinutes: Math.max(1, Math.round(ttlSeconds / 60)),
       })
       .catch(() => false);
@@ -676,10 +667,7 @@ export class AuthService {
       const email = dto.email!.trim();
       const user = await db.user.findFirst({
         where: {
-          email:
-            adminScope === 'root'
-              ? email
-              : { equals: email, mode: 'insensitive' },
+          email: adminScope ? email : { equals: email, mode: 'insensitive' },
         },
         select: { id: true, status: true, role: true, email: true },
       });
