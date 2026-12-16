@@ -1,10 +1,11 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { readFile } from 'node:fs/promises';
 import * as nodemailer from 'nodemailer';
 import type Transporter from 'nodemailer/lib/mailer';
 import { PrismaService } from '../../prisma/prisma.service';
 import { NotificationConfigService } from '../../settings/notification-config.service';
-import { smtpSecureFlag } from '../../settings/notification-config.types';
+import { smtpSecureFlag, type SmtpConfig } from '../../settings/notification-config.types';
 import {
   INotificationService,
   SendNotificationPayload,
@@ -129,13 +130,30 @@ export class MailService implements INotificationService {
     };
   }
 
-  private async buildTransporter(): Promise<{
+  private async readProtectedSmtp(): Promise<SmtpConfig | null> {
+    const path = this.config.get<string>('ROOT_RESET_SMTP_FILE');
+    if (!path) return null;
+    try {
+      const smtp = JSON.parse(await readFile(path, 'utf8')) as SmtpConfig;
+      const { host, port, encryption, user, pass, from } = smtp;
+      if (!host || !user || !pass || typeof from !== 'string' ||
+        !Number.isInteger(port) || port < 1 || port > 65535 ||
+        (encryption !== 'STARTTLS' && encryption !== 'SSL')) return null;
+      return smtp;
+    } catch {
+      return null;
+    }
+  }
+
+  private async buildTransporter(protectedSmtp = false): Promise<{
     transporter: Transporter | null;
     from: string;
     configured: boolean;
   }> {
-    const smtp = await this.notificationConfig.getRuntimeSmtp();
-    if (!smtp.host) {
+    const smtp = protectedSmtp
+      ? await this.readProtectedSmtp()
+      : await this.notificationConfig.getRuntimeSmtp();
+    if (!smtp?.host) {
       return { transporter: null, from: 'noreply@techwing.local', configured: false };
     }
 
@@ -144,6 +162,7 @@ export class MailService implements INotificationService {
       host: smtp.host,
       port: smtp.port,
       secure,
+      ...(protectedSmtp && { requireTLS: !secure }),
       auth:
         smtp.user || smtp.pass
           ? {
@@ -176,6 +195,26 @@ export class MailService implements INotificationService {
       text: content.text,
       html: content.html,
     });
+  }
+
+  async sendPasswordResetLink(options: {
+    to: string;
+    userName?: string;
+    resetUrl: string;
+    expiresMinutes: number;
+    protectedSmtp?: boolean;
+  }): Promise<boolean> {
+    const content = buildPasswordResetEmail({
+      recipientEmail: options.to,
+      userName: options.userName,
+      resetUrl: options.resetUrl,
+      frontendUrl: this.getFrontendUrl(),
+      expiresMinutes: options.expiresMinutes,
+      supportEmail: this.getSupportEmail(),
+    });
+
+    const result = await this.deliver({ to: options.to, ...content }, true, options.protectedSmtp);
+    return result.delivered;
   }
 
   async sendTestEmail(to: string, userName?: string): Promise<SentMailResult> {
@@ -446,18 +485,19 @@ export class MailService implements INotificationService {
     });
   }
 
-  private async deliver(mail: {
-    to: string;
-    subject: string;
-    text: string;
-    html: string;
-  }): Promise<SentMailResult> {
-    const { transporter, from, configured } = await this.buildTransporter();
+  private async deliver(
+    mail: { to: string; subject: string; text: string; html: string },
+    privateDelivery = false,
+    protectedSmtp = false,
+  ): Promise<SentMailResult> {
+    const { transporter, from, configured } = await this.buildTransporter(protectedSmtp);
 
     if (!transporter || !configured) {
-      this.logger.log(
-        `[dev-mail] to=${mail.to} subject=${mail.subject}\n${mail.text}`,
-      );
+      if (!privateDelivery) {
+        this.logger.log(
+          `[dev-mail] to=${mail.to} subject=${mail.subject}\n${mail.text}`,
+        );
+      }
       return {
         delivered: false,
         mode: 'dev-log',
@@ -479,7 +519,7 @@ export class MailService implements INotificationService {
       });
 
       return {
-        delivered: true,
+        delivered: !privateDelivery || info.accepted.length > 0,
         mode: 'smtp',
         from,
         to: mail.to,
@@ -489,6 +529,14 @@ export class MailService implements INotificationService {
         messageId: info.messageId,
       };
     } catch (err) {
+      if (privateDelivery) {
+        return {
+          delivered: false,
+          mode: 'smtp',
+          from,
+          ...mail,
+        };
+      }
       const message = err instanceof Error ? err.message : String(err);
       this.logger.error(`SMTP send failed: ${message}`);
       throw new BadRequestException(

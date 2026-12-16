@@ -171,20 +171,20 @@ function detailsTable(rows: string): string {
 export function buildPasswordResetEmail(options: {
   recipientEmail: string;
   userName?: string;
-  code: string;
   frontendUrl: string;
   expiresMinutes?: number;
   supportEmail?: string;
-}): EmailContent {
+} & ({ code: string; resetUrl?: never } | { resetUrl: string; code?: never })): EmailContent {
   const expiresMinutes = options.expiresMinutes ?? 10;
   const supportEmail = options.supportEmail || 'support@kadaima.com';
   const displayName = displayNameFrom(options);
   const base = options.frontendUrl.replace(/\/$/, '');
-  const resetUrl =
+  const resetUrl = options.resetUrl ?? (
     `${base}/reset-password` +
     `?channel=EMAIL` +
     `&email=${encodeURIComponent(options.recipientEmail)}` +
-    `&code=${encodeURIComponent(options.code)}`;
+    `&code=${encodeURIComponent(options.code ?? '')}`
+  );
 
   const subject = 'Reset your Kadaima Educational password';
   const text = [

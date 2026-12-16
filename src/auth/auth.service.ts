@@ -3,6 +3,9 @@ import {
   UnauthorizedException,
   ConflictException,
   BadRequestException,
+  ForbiddenException,
+  NotFoundException,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter2 } from '@nestjs/event-emitter';
@@ -10,7 +13,7 @@ import { OAuth2Client } from 'google-auth-library';
 import { PrismaService } from '../prisma/prisma.service';
 import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcrypt';
-import { createHash, randomInt } from 'crypto';
+import { createHash, randomBytes, randomInt } from 'crypto';
 import { authenticator } from 'otplib';
 import { RegisterDto } from './dto/register.dto';
 import { RegisterAccountDto } from './dto/register-account.dto';
@@ -40,8 +43,17 @@ import {
 import { assertValidSlug, slugFromName } from '../teachers/slug.util';
 import { AuditAction } from '@prisma/client';
 import { AuditService } from '../audit/audit.service';
+import { isRootPlatformOwner } from '../common/platform-owner';
+import { MailService } from '../notification/mail/mail.service';
 
 const DEFAULT_WORKSPACE_NAME = 'Techwing LMS';
+const ADMIN_RESET_DIGEST_PREFIX = 'admin-reset:';
+const ADMIN_RESET_TOKEN = /^(admin|owner|root)\.[A-Za-z0-9_-]{43}$/;
+
+type PasswordResetTokenData = Pick<
+  Prisma.PasswordResetTokenUncheckedCreateInput,
+  'userId' | 'channel' | 'token' | 'destination' | 'expiresAt'
+>;
 
 export const publicEnrollmentSetupAccount = {
   status: 'Active',
@@ -72,6 +84,7 @@ export class AuthService {
     private eventEmitter: EventEmitter2,
     private config: ConfigService,
     private auditService: AuditService,
+    private mailService: MailService,
   ) {
     this.googleClient = new OAuth2Client(
       this.config.get<string>('GOOGLE_CLIENT_ID'),
@@ -165,19 +178,15 @@ export class AuthService {
     const expiresAt = new Date(Date.now() + ttlSeconds * 1000);
     const expiresMinutes = Math.max(1, Math.round(ttlSeconds / 60));
 
-    await this.prisma.passwordResetToken.updateMany({
-      where: { userId, channel: PasswordResetChannel.EMAIL, isUsed: false },
-      data: { isUsed: true },
-    });
-
-    await this.prisma.passwordResetToken.create({
-      data: {
+    await this.prisma.$transaction(async (tx) => {
+      await this.lockPasswordResetUser(tx, userId);
+      await this.replacePasswordResetToken(tx, {
         token: tokenHash,
         userId,
         channel: PasswordResetChannel.EMAIL,
         destination: email.trim().toLowerCase(),
         expiresAt,
-      },
+      });
     });
 
     return { code: plainToken, expiresMinutes };
@@ -404,20 +413,15 @@ export class AuthService {
     const ttlSeconds = this.config.get<number>('RESET_TOKEN_TTL') ?? 600;
     const expiresAt = new Date(Date.now() + ttlSeconds * 1000);
 
-    // Invalidate prior unused tokens for this user+channel
-    await this.prisma.passwordResetToken.updateMany({
-      where: { userId, channel, isUsed: false },
-      data: { isUsed: true },
-    });
-
-    await this.prisma.passwordResetToken.create({
-      data: {
+    await this.prisma.$transaction(async (tx) => {
+      await this.lockPasswordResetUser(tx, userId);
+      await this.replacePasswordResetToken(tx, {
         token: tokenHash,
         userId,
         channel,
         destination,
         expiresAt,
-      },
+      });
     });
 
     this.eventEmitter.emit(
@@ -433,6 +437,167 @@ export class AuthService {
     );
   }
 
+  async issueAdminPasswordReset(
+    actorId: string,
+    targetId: string,
+    delivery: 'email' | 'manual',
+    options?: { rootAccountOnly: boolean },
+  ): Promise<
+    | { delivery: 'email' }
+    | { delivery: 'manual'; resetUrl: string; expiresAt: string }
+  > {
+    const ttlSeconds = this.config.get<number>('RESET_TOKEN_TTL') ?? 600;
+    const reset = await this.prisma.$transaction(
+      async (tx) => {
+        const actor = await tx.user.findUnique({
+          where: { id: actorId },
+          select: { email: true, role: true, status: true },
+        });
+        if (actor?.role !== Role.SUPER_ADMIN || actor.status !== 'Active') {
+          throw new ForbiddenException(
+            'Only an active Super Admin can issue an administrator password reset.',
+          );
+        }
+
+        await this.lockPasswordResetUser(tx, targetId);
+        const target = await tx.user.findUnique({
+          where: { id: targetId },
+          select: {
+            email: true,
+            role: true,
+            status: true,
+            name: true,
+            firstName: true,
+          },
+        });
+        if (!target) throw new NotFoundException('User not found.');
+
+        const actorIsOwner = isRootPlatformOwner(actor);
+        const targetIsOwner = isRootPlatformOwner(target);
+        if (options?.rootAccountOnly && !targetIsOwner) {
+          throw new ForbiddenException('This password reset is available for the root account only.');
+        }
+        if (actorId === targetId && !targetIsOwner) {
+          throw new BadRequestException(
+            'Use the sign-in password reset to reset your own password.',
+          );
+        }
+        if (targetIsOwner && delivery !== 'email') {
+          throw new ForbiddenException(
+            'Password reset for the platform owner is available by email only.',
+          );
+        }
+        if (
+          target.role === Role.SUPER_ADMIN &&
+          !targetIsOwner &&
+          !actorIsOwner
+        ) {
+          throw new ForbiddenException(
+            'This account is protected from administrator password resets.',
+          );
+        }
+        if (target.status !== 'Active') {
+          throw new BadRequestException(
+            'Password reset is available for active accounts.',
+          );
+        }
+
+        const otherAccountScope = actorIsOwner ? 'owner' : 'admin';
+        const scope = targetIsOwner ? 'root' : otherAccountScope;
+        const token = `${scope}.${randomBytes(32).toString('base64url')}`;
+        const expiresAt = new Date(Date.now() + ttlSeconds * 1000);
+        const record = await this.replacePasswordResetToken(tx, {
+          token: this.hashAdminResetToken(token),
+          userId: targetId,
+          channel: PasswordResetChannel.EMAIL,
+          destination: target.email,
+          expiresAt,
+        });
+        const frontendOrigin = targetIsOwner && this.config.get('NODE_ENV') === 'production'
+          ? 'https://kadaima.com'
+          : this.mailService.getFrontendUrl();
+        const resetUrl = new URL('/reset-password', frontendOrigin);
+        resetUrl.hash = new URLSearchParams({
+          channel: PasswordResetChannel.EMAIL,
+          email: target.email,
+          code: token,
+        }).toString();
+        return {
+          tokenId: record.id,
+          email: target.email,
+          userName: target.name || target.firstName,
+          expiresAt,
+          targetIsOwner,
+          resetUrl: resetUrl.toString(),
+        };
+      },
+    );
+    const { tokenId, email, userName, expiresAt, targetIsOwner, resetUrl } = reset;
+
+    if (delivery === 'manual') {
+      return {
+        delivery,
+        resetUrl,
+        expiresAt: expiresAt.toISOString(),
+      };
+    }
+
+    const delivered = await this.mailService
+      .sendPasswordResetLink({
+        to: email,
+        userName: userName || undefined,
+        resetUrl,
+        ...(targetIsOwner && { protectedSmtp: true }),
+        expiresMinutes: Math.max(1, Math.round(ttlSeconds / 60)),
+      })
+      .catch(() => false);
+
+    if (!delivered) {
+      await this.prisma.passwordResetToken.updateMany({
+        where: { id: tokenId, isUsed: false },
+        data: { isUsed: true },
+      });
+      throw new ServiceUnavailableException(
+        targetIsOwner
+          ? 'The platform owner’s reset email could not be sent. Check the email configuration and try again.'
+          : 'The reset email could not be sent. Create a manual reset link instead.',
+      );
+    }
+
+    return { delivery };
+  }
+
+  private hashAdminResetToken(token: string) {
+    // Invite OTP digests are plain hex. Only password recovery can look up this prefix.
+    return ADMIN_RESET_DIGEST_PREFIX + this.hashResetToken(token);
+  }
+
+  private async lockPasswordResetUser(
+    tx: Prisma.TransactionClient,
+    userId: string,
+  ) {
+    await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${userId}::uuid FOR UPDATE`;
+  }
+
+  private async replacePasswordResetToken(
+    tx: Prisma.TransactionClient,
+    data: PasswordResetTokenData,
+  ) {
+    const adminDigestFilter = { startsWith: ADMIN_RESET_DIGEST_PREFIX };
+    await tx.passwordResetToken.updateMany({
+      where: {
+        userId: data.userId,
+        channel: data.channel,
+        isUsed: false,
+        token: data.token.startsWith(ADMIN_RESET_DIGEST_PREFIX)
+          ? adminDigestFilter
+          : { not: adminDigestFilter },
+      },
+      data: { isUsed: true },
+    });
+    return tx.passwordResetToken.create({ data, select: { id: true } });
+  }
+
   /** Validate a reset token without consuming it (used by magic-link page). */
   async validateResetToken(dto: ValidateResetTokenDto) {
     await this.findValidResetRecord(dto);
@@ -440,17 +605,29 @@ export class AuthService {
   }
 
   async resetPassword(dto: ResetPasswordDto) {
-    const { userId, record } = await this.findValidResetRecord(dto);
+    const { userId } = await this.findValidResetRecord(dto);
     const passwordHash = await this.hashPassword(dto.newPassword);
 
     await this.prisma.$transaction(async (tx) => {
+      await this.lockPasswordResetUser(tx, userId);
+      const current = await this.findValidResetRecord(dto, tx);
+      if (current.userId !== userId) {
+        throw this.invalidPasswordResetToken(dto.channel);
+      }
+      const claimed = await tx.passwordResetToken.updateMany({
+        where: {
+          id: current.record.id,
+          isUsed: false,
+          expiresAt: { gt: new Date() },
+        },
+        data: { isUsed: true },
+      });
+      if (claimed.count !== 1) {
+        throw this.invalidPasswordResetToken(dto.channel);
+      }
       await tx.user.update({
         where: { id: userId },
         data: { passwordHash },
-      });
-      await tx.passwordResetToken.update({
-        where: { id: record.id },
-        data: { isUsed: true },
       });
       await tx.passwordResetToken.updateMany({
         where: { userId, isUsed: false },
@@ -476,24 +653,52 @@ export class AuthService {
     return { message: 'Password updated successfully. You can sign in now.' };
   }
 
-  private async findValidResetRecord(dto: ValidateResetTokenDto | ResetPasswordDto) {
-    const tokenHash = this.hashResetToken(dto.token.trim());
-    let userId: string | null = null;
+  private invalidPasswordResetToken(channel: ForgotPasswordChannelDto) {
+    return new BadRequestException(
+      channel === ForgotPasswordChannelDto.EMAIL
+        ? 'Invalid or expired reset link.'
+        : 'Invalid or expired reset code.',
+    );
+  }
+
+  private async findValidResetRecord(
+    dto: ValidateResetTokenDto | ResetPasswordDto,
+    db: Prisma.TransactionClient = this.prisma,
+  ) {
+    const token = dto.token.trim();
+    const adminScope = ADMIN_RESET_TOKEN.exec(token)?.[1];
+    const tokenHash = adminScope
+      ? this.hashAdminResetToken(token)
+      : this.hashResetToken(token);
+    let userId: string;
 
     if (dto.channel === ForgotPasswordChannelDto.EMAIL) {
-      const user = await this.prisma.user.findFirst({
+      const email = dto.email!.trim();
+      const user = await db.user.findFirst({
         where: {
-          email: { equals: dto.email!.trim(), mode: 'insensitive' },
+          email:
+            adminScope === 'root'
+              ? email
+              : { equals: email, mode: 'insensitive' },
         },
-        select: { id: true, status: true },
+        select: { id: true, status: true, role: true, email: true },
       });
       if (!user || user.status === 'Inactive') {
-        throw new BadRequestException('Invalid or expired reset link.');
+        throw this.invalidPasswordResetToken(dto.channel);
+      }
+      if (
+        adminScope &&
+        (user.status !== 'Active' ||
+          isRootPlatformOwner(user) !== (adminScope === 'root') ||
+          (user.role === Role.SUPER_ADMIN && adminScope === 'admin'))
+      ) {
+        throw this.invalidPasswordResetToken(dto.channel);
       }
       userId = user.id;
     } else {
+      if (adminScope) throw this.invalidPasswordResetToken(dto.channel);
       const normalized = validateAndCleanSriLankanNumber(dto.phoneNumber!);
-      const user = await this.prisma.user.findFirst({
+      const user = await db.user.findFirst({
         where: {
           OR: [
             { phoneNumber: normalized },
@@ -505,12 +710,12 @@ export class AuthService {
         select: { id: true },
       });
       if (!user) {
-        throw new BadRequestException('Invalid or expired reset code.');
+        throw this.invalidPasswordResetToken(dto.channel);
       }
       userId = user.id;
     }
 
-    const record = await this.prisma.passwordResetToken.findFirst({
+    const record = await db.passwordResetToken.findFirst({
       where: {
         userId,
         token: tokenHash,
@@ -520,11 +725,7 @@ export class AuthService {
     });
 
     if (!record || record.expiresAt <= new Date()) {
-      throw new BadRequestException(
-        dto.channel === ForgotPasswordChannelDto.EMAIL
-          ? 'Invalid or expired reset link.'
-          : 'Invalid or expired reset code.',
-      );
+      throw this.invalidPasswordResetToken(dto.channel);
     }
 
     return { userId, record };

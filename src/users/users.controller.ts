@@ -9,6 +9,10 @@ import {
   Query,
   UseGuards,
   Req,
+  Header,
+  HttpCode,
+  HttpStatus,
+  ParseUUIDPipe,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -17,9 +21,13 @@ import {
   ApiResponse,
   ApiQuery,
 } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import { UsersService } from './users.service';
 import { CreateUserDto } from './dto/create-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
+import { AdminPasswordResetDto } from './dto/admin-password-reset.dto';
+import { AuthService } from '../auth/auth.service';
+import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
 import { PoliciesGuard } from '../auth/guards/policies.guard';
 import { CheckPolicies } from '../auth/decorators/policies.decorator';
@@ -31,7 +39,10 @@ import { Audit } from '../audit/audit-log.decorator';
 @UseGuards(JwtAuthGuard, PoliciesGuard)
 @Controller('users')
 export class UsersController {
-  constructor(private usersService: UsersService) {}
+  constructor(
+    private usersService: UsersService,
+    private authService: AuthService,
+  ) {}
 
   @Get()
   @CheckPolicies({ action: Action.READ, subject: Subject.USERS })
@@ -100,6 +111,25 @@ export class UsersController {
     @Body() dto: UpdateUserDto,
   ) {
     return this.usersService.updateUser(req.user.workspaceId, id, dto, req.user.id);
+  }
+
+  @Post(':id/password-reset')
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'private, no-store')
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
+  @CheckPolicies({ action: Action.EDIT, subject: Subject.USERS })
+  @Audit('USER_PASSWORD_RESET', AuditAction.UPDATE)
+  @ApiOperation({
+    summary: 'Issue a one-time password reset link as a Super Admin',
+  })
+  requestPasswordReset(
+    @CurrentUser() actor: { id: string },
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: AdminPasswordResetDto,
+  ) {
+    return this.authService.issueAdminPasswordReset(actor.id, id, dto.delivery, {
+      rootAccountOnly: true,
+    });
   }
 
   @Post(':id/soft-delete')

@@ -24,7 +24,7 @@ export class ResetPasswordDto {
   @IsString()
   phoneNumber?: string;
 
-  @ApiProperty({ description: '6-digit OTP from email or SMS' })
+  @ApiProperty({ description: 'One-time password reset link token or OTP' })
   @IsString()
   @MinLength(4)
   token: string;
